@@ -2,8 +2,8 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-PI_SDK_SPECS=("0.74.0" "0.79.3" "0.80.10" "0.84.1" "0.85.1" "0.86.1")
-OMP_SDK_SPECS=("17.0.1" "17.2.12" "18.2.6")
+PI_SDK_SPECS=("0.74.0" "0.79.3" "0.80.10" "0.84.1" "0.85.1" "0.86.1" "1.10.0")
+OMP_SDK_SPECS=("17.0.1" "17.2.12" "18.2.6" "19.6.0")
 LATEST_OMP_SDK_SPEC="${OMP_SDK_SPECS[${#OMP_SDK_SPECS[@]} - 1]}"
 DRY_RUN=0
 MATRIX_ROOT=""
@@ -33,7 +33,7 @@ usage() {
   cat <<'USAGE'
 Usage: scripts/check-host-matrix.sh [--dry-run]
 
-Runs the Pi SDK compatibility matrix and isolated OMP 17.0.1, 17.2.12, and 18.2.6
+Runs the Pi SDK compatibility matrix and isolated OMP 17.0.1, 17.2.12, 18.2.6, and 19.6.0
 compile, internal-test, and runtime-smoke checks, followed by package checks. All installs,
 build output, caches, host state, and temporary copies stay outside the checkout.
 

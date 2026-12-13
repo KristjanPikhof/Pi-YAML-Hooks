@@ -5,7 +5,7 @@
 - macOS or Linux
 - Node.js `>=22.19.0`
 - `bash` on `PATH`
-- Pi or OMP
+- Pi or OMP (OMP `19.6.0` requires Bun `>=1.4.4`)
 
 Windows is unsupported.
 
@@ -40,7 +40,7 @@ Choose one path:
 
 | Host and scope | Preferred path |
 |---|---|
-| Pi global | `~/.pi/agent/hook/hooks.yaml` |
+| Pi default global | `~/.pi/agent/hook/hooks.yaml` |
 | Pi project | `<project>/.pi/hook/hooks.yaml` |
 | OMP default global | `~/.omp/agent/hook/hooks.yaml` |
 | OMP named-profile global | `~/.omp/profiles/<profile>/agent/hook/hooks.yaml` |
@@ -64,10 +64,12 @@ The extension loads the first existing global candidate and the first project ca
 
 ### Pi
 
-Global candidates:
+The native extension uses Pi's active agent directory for global hooks, trust, and logs. It defaults to `~/.pi/agent`. On Pi `1.7` and later, `--agent-dir` takes precedence over `PI_CODING_AGENT_DIR`. Install the extension and run Pi with the same directory.
 
-1. `~/.pi/agent/hook/hooks.yaml`
-2. `~/.pi/agent/hooks.yaml`
+Global candidates, in order:
+
+1. `<agent-dir>/hook/hooks.yaml`
+2. `<agent-dir>/hooks.yaml`
 
 Project candidates:
 
@@ -104,7 +106,7 @@ Trust stores are separate:
 
 | Host | Trust store |
 |---|---|
-| Pi | `~/.pi/agent/trusted-projects.json` |
+| Pi | `<agent-dir>/trusted-projects.json` (default: `~/.pi/agent/trusted-projects.json`) |
 | OMP default | `~/.omp/agent/trusted-projects.json` |
 | OMP named profile | `~/.omp/profiles/<profile>/agent/trusted-projects.json` |
 

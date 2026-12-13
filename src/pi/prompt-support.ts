@@ -47,7 +47,9 @@ async function handlePiBeforeAgentStart(
   api: PiExtensionAPI,
   runtimeRegistry: RuntimeRegistry | undefined,
 ): Promise<PiBeforeAgentStartEventResult | undefined> {
-  const blocks = await buildPromptBlocks(event.prompt, ctx, api, runtimeRegistry)
+  // Legacy Pi user turns lack messageType; custom turns have no prompt.
+  const prompt = "prompt" in event ? event.prompt : undefined
+  const blocks = await buildPromptBlocks(prompt, ctx, api, runtimeRegistry)
   if (blocks === undefined || blocks.length === 0) return undefined
 
   // Pi >= 0.86 exposes mutable `systemPromptOptions`. Appending there lets the
@@ -78,7 +80,7 @@ async function handleOmpBeforeAgentStart(
 }
 
 async function buildPromptBlocks(
-  prompt: string,
+  prompt: string | undefined,
   ctx: PiExtensionContext | OmpExtensionContext,
   api: PiExtensionAPI | OmpExtensionAPI,
   runtimeRegistry: RuntimeRegistry | undefined,
@@ -88,7 +90,7 @@ async function buildPromptBlocks(
     const sessionMetadata = captureSessionMetadata(ctx, getHookHostProfile().kind, api)
     const loaded = runtimeRegistry?.getHookLoadFor(ctx.cwd)
     const awareness = buildHookAwarenessSystemPrompt(ctx, loaded)
-    if (!runtimeRegistry || process.platform === "win32") {
+    if (prompt === undefined || !runtimeRegistry || process.platform === "win32") {
       return awareness ? [awareness] : []
     }
 

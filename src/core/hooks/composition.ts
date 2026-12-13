@@ -87,17 +87,10 @@ export function parseHooksObject(
   parsed.hooks.forEach((hookDefinition, index) => {
     const parsedHook = parseHookDefinition(filePath, hookDefinition, index, seenIds)
     errors.push(...parsedHook.errors)
-    if (!parsedHook.hook) {
-      if (parsedHook.override) {
-        overrides.push(parsedHook.override)
-      }
-      return
-    }
-
     if (parsedHook.override) {
       overrides.push(parsedHook.override)
-      return
     }
+    if (!parsedHook.hook) return
 
     const existing = hooks.get(parsedHook.hook.event) ?? []
     hooks.set(parsedHook.hook.event, [...existing, parsedHook.hook])
@@ -105,7 +98,12 @@ export function parseHooksObject(
 
   errors.push(...validateAsyncQueueConfigs(hooks))
 
-  const policyDiagnostics = policy.diagnose(hooks)
+  // Diagnose replacements alongside ordinary hooks, but only compose accepted
+  // replacements later, once their targets are known.
+  const replacements = overrides.flatMap(({ replacement }) => replacement ? [replacement] : [])
+  const policyDiagnostics = policy.diagnose(
+    replacements.length ? mergeHookMaps(hooks, toHookMap(replacements)) : hooks,
+  )
   for (const message of policyDiagnostics.errors) {
     errors.push({ code: "unsupported_on_pi", filePath, message })
   }
@@ -140,7 +138,7 @@ export function parseHooksObject(
 
   return {
     hooks,
-    overrides,
+    overrides: overrides.filter(({ replacement }) => !replacement || !policyDiagnostics.invalidHooks.has(replacement)),
     errors: dedupeValidationErrors(errors),
     ...(policyDiagnostics.advisories.length > 0 ? { advisories: policyDiagnostics.advisories } : {}),
     files: [filePath],
@@ -177,54 +175,37 @@ export function mergeHookMapsInto(target: HookMap, source: HookMap): void {
   }
 }
 
-// P2 #3 fix: build the id→index map once up front instead of rescanning all
-// hooks on every override. The previous quadratic loop also silently lost
-// information when two hooks shared the same `id:` across different files —
-// the second insertion clobbered the first, so an override could ambiguously
-// hit either hook depending on traversal order. We now detect that case and
-// emit `duplicate_hook_id`. Overrides keep their existing semantics: each
-// override mutates the ordered hook list in turn (splice/replace), and we
-// keep the index map current as we go.
 export function resolveOverrides(
   hooks: HookMap,
   overrides: HookOverrideEntry[],
+  additions?: HookMap,
 ): { hooks: HookMap; errors: HookValidationError[] } {
-  const orderedHooks = flattenHookMap(hooks)
+  const orderedHooks: HookConfig[] = []
   const errors: HookValidationError[] = []
-
   const idIndex = new Map<string, number>()
-  const idSources = new Map<string, HookConfig[]>()
-  orderedHooks.forEach((hook, index) => {
-    if (!hook.id) return
-    const existing = idSources.get(hook.id)
-    if (existing) {
-      existing.push(hook)
-    } else {
-      idSources.set(hook.id, [hook])
-    }
-    // Last-wins for the actual lookup — preserves the prior behaviour while
-    // we surface the duplicate as a validation error below.
-    idIndex.set(hook.id, index)
-  })
 
-  for (const [id, hooksWithId] of idSources) {
-    if (hooksWithId.length <= 1) continue
-    // Emit one error per *additional* source so operators see exactly which
-    // file pairs collide. Anchor the error on the duplicate file so the
-    // message points at the offending hook, not the surviving one.
-    const [first, ...rest] = hooksWithId
-    if (!first) continue
-    for (const dup of rest) {
-      errors.push(
-        createError(
-          dup.source.filePath,
-          "duplicate_hook_id",
-          `hooks[${dup.source.index}].id duplicates hook id \"${id}\" already defined at ${first.source.filePath}#hooks[${first.source.index}].`,
-          `hooks[${dup.source.index}].id`,
-        ),
-      )
-    }
+  function hasCollision(hook: HookConfig, targetIndex?: number): boolean {
+    if (!hook.id) return false
+    const existing = idIndex.get(hook.id)
+    if (existing === undefined || existing === targetIndex) return false
+    const first = orderedHooks[existing]!.source
+    const path = `hooks[${hook.source.index}].id`
+    errors.push(createError(
+      hook.source.filePath,
+      "duplicate_hook_id",
+      `${path} duplicates hook id "${hook.id}" already defined at ${first.filePath}#hooks[${first.index}].`,
+      path,
+    ))
+    return true
   }
+
+  function append(hook: HookConfig): void {
+    if (hasCollision(hook)) return
+    if (hook.id) idIndex.set(hook.id, orderedHooks.length)
+    orderedHooks.push(hook)
+  }
+
+  flattenHookMap(hooks).forEach(append)
 
   for (const override of overrides) {
     const targetIndex = idIndex.get(override.targetId)
@@ -254,6 +235,7 @@ export function resolveOverrides(
     }
 
     if (override.replacement) {
+      if (hasCollision(override.replacement, targetIndex)) continue
       orderedHooks.splice(targetIndex, 1, override.replacement)
       // Replacement keeps the same index. The overridden id no longer owns
       // that slot; if the replacement carries an id, the new id owns it.
@@ -264,6 +246,9 @@ export function resolveOverrides(
     }
   }
 
+  // Only prior files are override targets. Check this file's additions against
+  // the surviving IDs now, even when there is no subsequent file.
+  if (additions) flattenHookMap(additions).forEach(append)
   return { hooks: toHookMap(orderedHooks), errors }
 }
 
@@ -330,10 +315,6 @@ export function validateAsyncQueueConfigs(hooks: HookMap): HookValidationError[]
 
 export function flattenHookMap(hooks: HookMap): HookConfig[] {
   return Array.from(hooks.values()).flat()
-}
-
-export function countHookConfigs(hooks: HookMap): number {
-  return flattenHookMap(hooks).length
 }
 
 function toHookMap(hooks: HookConfig[]): HookMap {

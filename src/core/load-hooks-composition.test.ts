@@ -1,4 +1,4 @@
-import { mkdtempSync, mkdirSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs"
+import { mkdtempSync, mkdirSync, realpathSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs"
 import os from "node:os"
 import path from "node:path"
 
@@ -6,9 +6,11 @@ import {
   __resetSnapshotCacheForTests,
   __snapshotCacheKeysForTests,
   __snapshotCacheSizeForTests,
+  getActiveHookPolicy,
   loadDiscoveredHooks,
   loadDiscoveredHooksSnapshot,
   parseHooksFile,
+  setActiveHookPolicy,
 } from "./load-hooks.js"
 
 interface Case {
@@ -17,7 +19,7 @@ interface Case {
 }
 
 function createSandbox(name: string): string {
-  return mkdtempSync(path.join(os.tmpdir(), `pi-yaml-hooks-${name}-`))
+  return realpathSync.native(mkdtempSync(path.join(os.tmpdir(), `pi-yaml-hooks-${name}-`)))
 }
 
 function cleanup(dir: string): void {
@@ -108,6 +110,46 @@ const cases: Case[] = [
           ? { ok: true }
           : { ok: false, detail: JSON.stringify({ ids: getHookIds(result, "session.created"), errors: result.errors, files: result.files }) }
       } finally {
+        cleanup(sandbox)
+      }
+    },
+  },
+  {
+    name: "active policy rejects unsafe replacements without losing originals or valid replacement advisories",
+    run: () => {
+      const sandbox = createSandbox("replacement-policy")
+      const previous = getActiveHookPolicy()
+      try {
+        const projectRoot = path.join(sandbox, "project")
+        writeYaml(path.join(projectRoot, "base.yaml"), `hooks:
+  - { id: keep, event: session.created, actions: [{ notify: base }] }
+  - { id: change, event: session.created, actions: [{ notify: old }] }
+`)
+        const root = writeYaml(path.join(projectRoot, ".pi", "hook", "hooks.yaml"), `imports: [../../base.yaml]
+hooks:
+  - { override: keep, event: session.created, actions: [{ command: unsupported }] }
+  - { override: change, id: new, event: session.created, scope: child, actions: [{ notify: new }] }
+`)
+        setActiveHookPolicy({
+          diagnose: (hooks) => {
+            const candidates = hooks.get("session.created") ?? []
+            const invalid = candidates.filter((hook) => hook.actions.some((action) => "command" in action))
+            return {
+              invalidHooks: new Set(invalid),
+              errors: invalid.map(() => "unsupported command"),
+              advisories: candidates.filter((hook) => hook.scope === "child").map(() => "child only"),
+            }
+          },
+        })
+        const result = loadTrustedProject(projectRoot, path.join(sandbox, "home"))
+        const ids = getHookIds(result, "session.created")
+        return ids.join(",") === "keep,new" && result.errors.length === 1 &&
+          result.errors[0]?.code === "unsupported_on_pi" && result.errors[0].filePath === root &&
+          result.advisories.join(",") === "child only"
+          ? { ok: true }
+          : { ok: false, detail: JSON.stringify({ ids, errors: result.errors, advisories: result.advisories }) }
+      } finally {
+        setActiveHookPolicy(previous)
         cleanup(sandbox)
       }
     },
@@ -898,7 +940,7 @@ const cases: Case[] = [
     },
   },
   {
-    name: "P2-3: duplicate hook id across files surfaces duplicate_hook_id error",
+    name: "duplicates in the last import and root are reported once each and never activated",
     run: () => {
       const sandbox = createSandbox("duplicate-id-across-files")
       try {
@@ -914,16 +956,54 @@ const cases: Case[] = [
         )
         writeYaml(
           path.join(projectRoot, ".pi", "hook", "hooks.yaml"),
-          `imports:\n  - ../../shared/a.yaml\n  - ../../shared/b.yaml\nhooks: []\n`,
+          `imports: [../../shared/a.yaml, ../../shared/b.yaml]
+hooks:
+  - { id: other, event: session.created, actions: [{ notify: other }] }
+  - { id: shared, event: session.idle, actions: [{ notify: root }] }
+`,
         )
 
         const result = loadTrustedProject(projectRoot, homeDir)
-        const fired = result.errors.some(
-          (error) => error.code === "duplicate_hook_id" && error.message.includes('"shared"') && error.message.includes("a.yaml"),
-        )
-        return fired
+        const ids = getHookIds(result, "session.created")
+        const [second, root] = result.errors
+        return result.errors.length === 2 && result.errors.every((error) =>
+          error.code === "duplicate_hook_id" && error.message.includes('"shared"') && error.message.includes("a.yaml#hooks[0]"),
+        ) && second?.filePath.endsWith("b.yaml") && second.path === "hooks[0].id" &&
+          root?.filePath.endsWith("hooks.yaml") && root.path === "hooks[1].id" &&
+          ids.join(",") === "shared,other" && result.hooks.get("session.created")?.[0]?.source.filePath.endsWith("a.yaml") &&
+          !result.hooks.has("session.idle")
           ? { ok: true }
-          : { ok: false, detail: JSON.stringify(result.errors) }
+          : { ok: false, detail: JSON.stringify({ ids, errors: result.errors }) }
+      } finally {
+        cleanup(sandbox)
+      }
+    },
+  },
+  {
+    name: "replacement cannot take another active id but can retain its own",
+    run: () => {
+      const sandbox = createSandbox("replacement-id-collision")
+      try {
+        const projectRoot = path.join(sandbox, "project")
+        writeYaml(path.join(projectRoot, "base.yaml"), `hooks:
+  - { id: first, event: session.created, actions: [{ notify: first }] }
+  - { id: second, event: session.created, actions: [{ notify: second }] }
+  - { id: third, event: session.created, actions: [{ notify: third }] }
+`)
+        const root = writeYaml(path.join(projectRoot, ".pi", "hook", "hooks.yaml"), `imports: [../../base.yaml]
+hooks:
+  - { override: first, id: second, event: session.created, actions: [{ notify: collision }] }
+  - { override: second, disable: true }
+  - { override: third, id: third, event: session.created, actions: [{ notify: changed }] }
+`)
+        const result = loadTrustedProject(projectRoot, path.join(sandbox, "home"))
+        const ids = getHookIds(result, "session.created")
+        const [error] = result.errors
+        return result.errors.length === 1 && error?.code === "duplicate_hook_id" &&
+          error.filePath === root && error.path === "hooks[0].id" && ids.join(",") === "first,third" &&
+          result.hooks.get("session.created")?.[1]?.source.filePath === root
+          ? { ok: true }
+          : { ok: false, detail: JSON.stringify({ ids, errors: result.errors }) }
       } finally {
         cleanup(sandbox)
       }

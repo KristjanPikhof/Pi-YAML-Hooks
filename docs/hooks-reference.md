@@ -62,7 +62,7 @@ Custom tool names work with exact and wildcard tool events. Built-in tool names 
 
 Each successful, non-empty stdout value becomes a system-context block for the current turn. Failed, timed-out, blocked, truncated, or empty output is ignored. The turn continues if a hook fails. Total accepted output is capped at 64 KiB per prompt; a block that does not fit is skipped in full.
 
-The input contains expanded text only. Hooks cannot rewrite or reject the prompt, inspect attachments, or identify whether the prompt came from TUI, RPC, or another extension.
+The input contains expanded text only. Hooks cannot rewrite or reject the prompt, inspect attachments, or identify whether the prompt came from TUI, RPC, or another extension. A Pi custom message can start a turn without a user prompt. In that case, hook awareness still applies, but `user.prompt.submit` does not run.
 
 On Pi `0.86` and later, hook context is appended through the host's prompt sections instead of replacing `systemPrompt`, which keeps the host's prompt cache warm. Older hosts, and Pi sessions where another extension has forced a full system prompt, receive the same blocks appended to the system prompt string.
 
@@ -260,7 +260,11 @@ hooks:
     disable: true
 ```
 
-The target must have loaded earlier. Duplicate IDs and missing targets fail validation.
+The target must come from an earlier file. Reusing an active `id` without `override` is a validation error, even in the last import or root file. The earlier hook stays active.
+
+A replacement follows the same host restrictions as an ordinary hook. It can keep the target's ID by specifying it again, but cannot take another active hook's ID. If the host rejects the replacement, the original hook stays in place.
+
+`/hooks-status` and `/hooks-validate` count hooks after composition. A disabled hook contributes zero. A project replacement of a global hook counts as one project hook and no global hook.
 
 ## Bash input
 

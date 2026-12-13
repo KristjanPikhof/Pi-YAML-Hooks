@@ -2,7 +2,6 @@ import { statSync } from "node:fs"
 import path from "node:path"
 
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent"
-import type { AutocompleteItem, AutocompleteProvider as PiAutocompleteProvider } from "@earendil-works/pi-tui"
 
 import {
   resolveHookConfigPaths,
@@ -66,8 +65,21 @@ const LOG_OPTION_ITEMS: AutocompleteItem[] = [
   { value: "--path", label: "--path", description: "Print only the hook log file path" },
 ]
 
-type HookAutocompleteProvider = PiAutocompleteProvider & {
-  shouldTriggerFileCompletion?: (lines: string[], cursorLine: number, cursorCol: number) => boolean
+// OMP rejects even type-only Pi TUI imports, and older Pi SDKs lack the provider factory.
+interface AutocompleteItem {
+  value: string
+  label: string
+  description?: string
+}
+
+interface HookAutocompleteProvider {
+  getSuggestions(
+    lines: string[],
+    cursorLine: number,
+    cursorCol: number,
+    // Pi passes an options object; OMP passes a signal and optional partial-results callback.
+    ...hostArgs: unknown[]
+  ): Promise<{ items: AutocompleteItem[]; prefix: string } | null>
 }
 
 type AutocompleteProviderFactory = (current: HookAutocompleteProvider) => HookAutocompleteProvider
@@ -273,9 +285,9 @@ function computeStatFingerprint(paths: readonly string[]): string {
 }
 
 function createHookAutocompleteProviderFactory(cwd: string): AutocompleteProviderFactory {
-  return (current: HookAutocompleteProvider): HookAutocompleteProvider => ({
-    async getSuggestions(lines, cursorLine, cursorCol, options) {
-      const currentSuggestions = await current.getSuggestions(lines, cursorLine, cursorCol, options)
+  return (current) => {
+    const getSuggestions: HookAutocompleteProvider["getSuggestions"] = async (lines, cursorLine, cursorCol, ...hostArgs) => {
+      const currentSuggestions = await current.getSuggestions(lines, cursorLine, cursorCol, ...hostArgs)
       const line = lines[cursorLine] ?? ""
       if (!line.slice(0, cursorCol).startsWith("/hooks")) {
         return currentSuggestions
@@ -294,14 +306,19 @@ function createHookAutocompleteProviderFactory(cwd: string): AutocompleteProvide
         prefix: hookSuggestions.prefix || currentSuggestions.prefix,
         items: mergeAutocompleteItems(hookSuggestions.items, currentSuggestions.items),
       }
-    },
-    applyCompletion(lines, cursorLine, cursorCol, item, prefix) {
-      return current.applyCompletion(lines, cursorLine, cursorCol, item, prefix)
-    },
-    shouldTriggerFileCompletion(lines, cursorLine, cursorCol) {
-      return current.shouldTriggerFileCompletion?.(lines, cursorLine, cursorCol) ?? false
-    },
-  })
+    }
+
+    // Only decorate suggestions. Native file, mention and inline completion
+    // methods may use private fields, so their receiver must stay the host provider.
+    return new Proxy({ getSuggestions }, {
+      has: (_, key) => key in current,
+      get: (wrapper, key) => {
+        if (key === "getSuggestions") return wrapper.getSuggestions
+        const value = Reflect.get(current, key)
+        return typeof value === "function" ? value.bind(current) : value
+      },
+    })
+  }
 }
 
 function getHookSuggestions(

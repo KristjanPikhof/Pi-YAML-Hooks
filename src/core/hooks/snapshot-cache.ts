@@ -2,7 +2,6 @@ import { createHash } from "node:crypto"
 import { readFileSync, statSync, type Stats } from "node:fs"
 
 import {
-  type HookConfig,
   type HookMap,
   type HookValidationError,
 } from "../types.js"
@@ -25,9 +24,8 @@ import {
   type DiscoveredHooksFileSnapshot,
 } from "./imports.js"
 import {
-  countHookConfigs,
   dedupeValidationErrors,
-  mergeHookMapsInto,
+  flattenHookMap,
   parseHooksFile,
   parseHooksObject,
   resolveOverrides,
@@ -187,10 +185,10 @@ function loadDiscoveredHooksFromSnapshots(
   snapshots: readonly DiscoveredHooksFileSnapshot[],
   projectResolution: ProjectHookResolution | undefined,
 ): HookDiscoveryResult {
-  const hooks = new Map<HookConfig["event"], HookConfig[]>()
+  let hooks: HookMap = new Map()
   const errors: HookValidationError[] = []
   const advisories: string[] = []
-  const sources: HookSourceSummary[] = []
+  const sourceFiles: DiscoveredHookConfigPath[] = []
   const files: string[] = []
   const watchPaths = new Set<string>()
   const loadedFiles = new Set<string>()
@@ -211,23 +209,24 @@ function loadDiscoveredHooksFromSnapshots(
       watchPaths.add(entry.filePath)
       files.push(entry.filePath)
       const result = loadSnapshotHooksFile(entry, envelopeCache)
-      const resolved = resolveOverrides(hooks, result.overrides)
-      hooks.clear()
-      mergeHookMapsInto(hooks, resolved.hooks)
-      mergeHookMapsInto(hooks, result.hooks)
+      const resolved = resolveOverrides(hooks, result.overrides, result.hooks)
+      hooks = resolved.hooks
       errors.push(...resolved.errors)
       errors.push(...result.errors)
       advisories.push(...(result.advisories ?? []))
-      sources.push({
-        scope: entry.scope,
-        filePath: entry.filePath,
-        hookCount: countHookConfigs(result.hooks),
-      })
+      sourceFiles.push({ scope: entry.scope, filePath: entry.filePath })
     }
   }
 
   errors.push(...validateAsyncQueueConfigs(hooks))
 
+  // Later files can disable or replace earlier hooks. Keep empty sources visible
+  // for diagnostics, but attribute each surviving hook to its defining file.
+  const counts = new Map<string, number>()
+  for (const { source } of flattenHookMap(hooks)) {
+    counts.set(source.filePath, (counts.get(source.filePath) ?? 0) + 1)
+  }
+  const sources = sourceFiles.map((file) => ({ ...file, hookCount: counts.get(file.filePath) ?? 0 }))
   return { hooks, errors: dedupeValidationErrors(errors), advisories, files, watchPaths: Array.from(watchPaths), sources }
 }
 
