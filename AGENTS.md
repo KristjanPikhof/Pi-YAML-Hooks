@@ -5,9 +5,9 @@ Agent contract for `pi-yaml-hooks`. Facts only; tutorials in `docs/`.
 ## Facts
 
 - Runtime: one `pi-yaml-hooks` package with native Pi and OMP extension entries. Type-only `pi-yaml-hooks/types` exports `HookConfig`, `HookEvent`, `BashHookContext`, `BashSessionMetadata`, `SessionDeletedReason`; smoke: `src/public-types-smoke.test.ts`.
-- Package engine: Node `>=22.19.0`; macOS/Linux only (`src/pi/register-adapter.ts` guards win32). OMP runtime smoke is verified with Bun `1.3.14`.
-- Pi host peers: `@earendil-works/pi-coding-agent` + `@earendil-works/pi-tui` as optional `*`; dev-pinned at exact `0.86.1`; compatibility matrix covers exact `0.74.0` + `0.79.3` + `0.80.10` + `0.84.1` + `0.85.1` + `0.86.1`. Current live Pi evidence is exact `0.86.1`, including `--no-builtin-tools`; this is not a broader range claim. The `0.74.0`/`0.79.3` rows stay in the matrix as the supported floor.
-- OMP host peers: `@oh-my-pi/pi-coding-agent` + `@oh-my-pi/pi-tui` as optional `*`; dev-pinned and compile/runtime-tested at exact `17.0.1` + `17.2.12` + `18.2.6`.
+- Package engine: Node `>=22.19.0`; macOS/Linux only (`src/pi/register-adapter.ts` guards win32). OMP `19.6.0` requires Bun `>=1.4.4`; runtime smokes verified with Bun `1.4.5`.
+- Pi host peers: `@earendil-works/pi-coding-agent` + `@earendil-works/pi-tui` as optional `*`; dev-pinned at `1.10.0`. Exact SDK rows: `0.74.0`, `0.79.3`, `0.80.10`, `0.84.1`, `0.85.1`, `0.86.1`, `1.10.0`. Keep `0.74.0`/`0.79.3` as the supported floor. Native smoke target: `1.10.0`, including `--agent-dir` and `--no-builtin-tools`.
+- OMP host peers: `@oh-my-pi/pi-coding-agent` + `@oh-my-pi/pi-tui` as optional `*`; dev-pinned at `19.6.0`. Exact compile and runtime rows: `17.0.1`, `17.2.12`, `18.2.6`, `19.6.0`.
 - No direct `@mariozechner/*` host deps. Transitive `@mariozechner/clipboard` may appear under Pi SDK packages in `package-lock.json`.
 - `package-lock.json` is canonical; no bun.lock.
 
@@ -17,7 +17,7 @@ Agent contract for `pi-yaml-hooks`. Facts only; tutorials in `docs/`.
 - `src/omp/index.ts`: OMP factory; gets and validates the active OMP agent directory before shared registration.
 - `src/core/`: host-agnostic. `runtime.ts` owns state; `load-hooks.ts` is a barrel; hook loading is in `core/hooks/*`; dispatch/actions/path/async are in `core/runtime/*`. Never import `src/pi/*` or host SDK types from core.
 - `src/pi/`: shared Pi-compatible adapter/register/lifecycle/registry, host event mappers, commands, autocomplete, diagnostics, prompt, `user_bash`, session lineage, unsupported policy; `adapter.ts` is a barrel.
-- `extensions/`: native TS entrypoints. `extensions/pi-yaml-hooks/index.ts` selects Pi; `extensions/omp-yaml-hooks/index.ts` selects OMP; generic `extensions/index.ts` remains Pi-compatible.
+- `extensions/`: native TS entrypoints. `extensions/pi-yaml-hooks/index.ts` reads Pi's active agent directory at registration; `extensions/omp-yaml-hooks/index.ts` selects OMP; generic `extensions/index.ts` remains Pi-compatible.
 - `examples/`: shipped: `pre-tool-developer-guards`, `post-tool-developer-feedback`, `README.md`. Repo-only: `atomic-commit-snapshot-worker`, snapshot helpers; not built-ins.
 - `docs/`: `README.md` is the router; `setup.md` owns paths, trust, imports, and environment variables; `hooks-reference.md` owns the runtime contract; `examples.md` owns copyable YAML; `debugging-hooks.md` and `maintaining.md` cover operations.
 - `scripts/`: test runner, SDK/host matrices, tail-log, Pi/OMP smoke helpers.
@@ -26,7 +26,7 @@ Agent contract for `pi-yaml-hooks`. Facts only; tutorials in `docs/`.
 ## Runtime contracts
 
 - Built-ins: events `tool.before.*`, `tool.after.*`, `file.changed`, `session.{created,idle,deleted}`; actions `bash`, `tool`, `notify`, `confirm`, `setStatus`; commands `/hooks-{status,validate,trust,reload,tail-log}`.
-- Diagnostics use host custom messages when available; prompt awareness runs at agent start.
+- Diagnostics use host custom messages when available. Prompt awareness runs at agent start; Pi custom turns without a prompt skip `user.prompt.submit`.
 - `command:` actions rejected. `tool:` gives the current matching Pi or OMP session a follow-up prompt; it does not execute tools or target other sessions.
 - `runIn: main` rejected for non-`bash`; for bash it does not change process/session context. Prefer `scope` for main-vs-child routing.
 - `action: stop` only affects `tool.before.*`; `async: true` + `action: stop` rejected at parse time and runtime warns once per source/runtime.
@@ -52,7 +52,7 @@ Agent contract for `pi-yaml-hooks`. Facts only; tutorials in `docs/`.
 - Build: `npm run build` before direct `dist/**/*.test.js`; emits `dist/extensions/*`.
 - Full tests: `npm run test:internal` = build + `node scripts/run-tests.mjs`; known timed-hook flake policy is in `docs/maintaining.md`.
 - `npm test` is consumer no-op; not validation. No lint script exists.
-- Pi SDK matrix: `npm run compat:sdk-matrix` checks exact `0.74.0` + `0.79.3` + `0.80.10` + `0.84.1` + `0.85.1` + `0.86.1`; `:future` is advisory only.
+- Pi SDK matrix: `npm run compat:sdk-matrix` checks the exact Pi rows above; `:future` adds npm `latest` as an advisory check.
 - Dual-host gate: `npm run compat:host-matrix -- --dry-run` previews; `npm run compat:host-matrix` runs Pi/OMP compile, tests, OMP smoke, package checks, cleanup, and drift assertions.
 - Runtime smokes: `bash scripts/smoke/pi-runtime-smoke.sh --automated` and `bash scripts/smoke/omp-runtime-smoke.sh`; both use isolated native package discovery.
 
@@ -67,5 +67,6 @@ Agent contract for `pi-yaml-hooks`. Facts only; tutorials in `docs/`.
 ## Pitfalls
 
 - Local atomic-commit hook may auto-commit per Edit/Write; expect one commit per edit in this environment.
+- OMP 19.6.0 rejects even type-only Pi TUI imports in shared extension code. Preserve native provider methods when wrapping autocomplete.
 - Future SDK pass is advisory; widening support also needs exact-version runtime smoke evidence for install discovery, paths/trust, slash commands, custom messages, RPC/TUI UI actions, TUI autocomplete, lifecycle hooks, and no-builtin-tools behavior.
 - Future Pi matrix may fail on stale session-bound regex wording; inspect `scripts/check-sdk-matrix.sh` before broadening claims.
