@@ -36,11 +36,11 @@ The default paths are:
 
 | Host | Log path |
 |---|---|
-| Pi | `~/.pi/agent/logs/pi-yaml-hooks.ndjson` |
+| Pi default | `~/.pi/agent/logs/pi-yaml-hooks.ndjson` |
 | OMP default | `~/.omp/agent/logs/pi-yaml-hooks.ndjson` |
 | OMP named profile | `~/.omp/profiles/<profile>/agent/logs/pi-yaml-hooks.ndjson` |
 
-An explicit `PI_YAML_HOOKS_LOG_FILE` overrides these paths.
+With a [custom Pi agent directory](./setup.md#pi), look under `<agent-dir>/logs/pi-yaml-hooks.ndjson`. An explicit `PI_YAML_HOOKS_LOG_FILE` overrides these paths.
 
 The packaged helper can filter an existing log:
 
@@ -51,7 +51,7 @@ The packaged helper can filter an existing log:
 ./scripts/tail-hook-log.sh --file /path/to/pi-yaml-hooks.ndjson --raw
 ```
 
-The helper cannot infer a named OMP profile by itself. Pass `--file` or launch it through `/hooks-tail-log --follow`.
+The helper cannot infer a custom Pi agent directory or named OMP profile by itself. Pass `--file` or launch it through `/hooks-tail-log --follow`.
 
 ## Interpret a trace
 
