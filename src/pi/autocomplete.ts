@@ -73,11 +73,13 @@ interface AutocompleteItem {
 }
 
 interface HookAutocompleteProvider {
+  triggerCharacters?: string[]
   getSuggestions(
     lines: string[],
     cursorLine: number,
     cursorCol: number,
-    options: { signal: AbortSignal; force?: boolean },
+    // Pi passes an options object; OMP passes a signal and optional partial-results callback.
+    ...hostArgs: unknown[]
   ): Promise<{ items: AutocompleteItem[]; prefix: string } | null>
   applyCompletion(
     lines: string[],
@@ -293,8 +295,9 @@ function computeStatFingerprint(paths: readonly string[]): string {
 
 function createHookAutocompleteProviderFactory(cwd: string): AutocompleteProviderFactory {
   return (current: HookAutocompleteProvider): HookAutocompleteProvider => ({
-    async getSuggestions(lines, cursorLine, cursorCol, options) {
-      const currentSuggestions = await current.getSuggestions(lines, cursorLine, cursorCol, options)
+    triggerCharacters: current.triggerCharacters,
+    async getSuggestions(lines, cursorLine, cursorCol, ...hostArgs) {
+      const currentSuggestions = await current.getSuggestions(lines, cursorLine, cursorCol, ...hostArgs)
       const line = lines[cursorLine] ?? ""
       if (!line.slice(0, cursorCol).startsWith("/hooks")) {
         return currentSuggestions

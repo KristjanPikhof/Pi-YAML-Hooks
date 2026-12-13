@@ -21,11 +21,13 @@ interface Case {
 type AutocompleteItem = { value: string; label: string; description?: string }
 type Suggestions = { items: AutocompleteItem[]; prefix: string } | null
 type AutocompleteProvider = {
+  triggerCharacters?: string[]
   getSuggestions: (
     lines: string[],
     cursorLine: number,
     cursorCol: number,
-    options: { signal: AbortSignal; force?: boolean },
+    options: { signal: AbortSignal; force?: boolean } | AbortSignal,
+    onPartial?: (suggestions: NonNullable<Suggestions>) => void,
   ) => Promise<Suggestions>
   applyCompletion: (
     lines: string[],
@@ -626,6 +628,27 @@ hooks: []
         return statusItems.length === 1 && statusItems[0].label === "/hooks-status"
           ? { ok: true }
           : { ok: false, detail: JSON.stringify(items) }
+      }),
+  },
+  {
+    name: "retains custom triggers and forwards OMP cancellation and partial suggestions",
+    run: async () =>
+      await withSandbox(async (projectDir) => {
+        const ctx = makeContext({ projectDir, hasUI: true, expose: true })
+        registerHookAutocomplete(ctx as never)
+        const cancellation = signal()
+        const interim = { items: [{ value: "#test", label: "#test" }], prefix: "#" }
+        let received: Suggestions = null
+        const provider = ctx.factories[0]({
+          ...createNoopProvider(),
+          triggerCharacters: ["#"],
+          async getSuggestions(_lines, _line, _col, options, onPartial) {
+            if (options === cancellation) onPartial?.(interim)
+            return null
+          },
+        })
+        await provider.getSuggestions(["#"], 0, 1, cancellation, (result) => { received = result })
+        return { ok: provider.triggerCharacters?.[0] === "#" && received === interim }
       }),
   },
   {
