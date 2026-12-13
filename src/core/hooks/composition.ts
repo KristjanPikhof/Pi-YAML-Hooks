@@ -317,10 +317,6 @@ export function flattenHookMap(hooks: HookMap): HookConfig[] {
   return Array.from(hooks.values()).flat()
 }
 
-export function countHookConfigs(hooks: HookMap): number {
-  return flattenHookMap(hooks).length
-}
-
 function toHookMap(hooks: HookConfig[]): HookMap {
   const hookMap = new Map<HookConfig["event"], HookConfig[]>()
   for (const hook of hooks) {

@@ -236,6 +236,32 @@ const cases: Case[] = [
           : { ok: false, detail: content }
       }),
   },
+  ...(["pi", "omp"] as const).map((host): Case => ({
+    name: `${host} status and validation count only surviving hooks at their effective sources`,
+    run: async () =>
+      await withSandbox({ trusted: true, host }, async (projectDir) => {
+        const globalDir = path.join(getHookHostProfile().agentDir, "hook")
+        mkdirSync(globalDir, { recursive: true })
+        writeFileSync(path.join(globalDir, "hooks.yaml"), `hooks:
+  - { id: remove, event: session.idle, actions: [{ notify: old }] }
+  - { id: replace, event: session.idle, actions: [{ notify: old }] }
+`)
+        writeProjectHooks(projectDir, `hooks:
+  - { override: remove, disable: true }
+  - { override: replace, event: session.created, actions: [{ notify: new }] }
+`)
+        const pi = createFakePi()
+        registerCommands(pi as never)
+        const ctx = createCtx({ cwd: projectDir, hasUI: true })
+        await pi.commands.get("hooks-status")!("", ctx)
+        await pi.commands.get("hooks-validate")!("", ctx)
+        const [status, validation] = pi.messages.map((message) => String(message.content))
+        return status.includes("Loaded 1 hook (global: 0, project: 1)") &&
+          validation.includes("1 loaded (0 global, 1 project)")
+          ? { ok: true }
+          : { ok: false, detail: JSON.stringify({ status, validation }) }
+      }),
+  })),
   {
     name: "hooks-status notes when project hooks exist but are untrusted",
     run: async () =>
