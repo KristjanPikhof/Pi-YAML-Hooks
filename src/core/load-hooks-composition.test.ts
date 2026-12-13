@@ -940,7 +940,7 @@ hooks:
     },
   },
   {
-    name: "P2-3: duplicate hook id across files surfaces duplicate_hook_id error",
+    name: "duplicates in the last import and root are reported once each and never activated",
     run: () => {
       const sandbox = createSandbox("duplicate-id-across-files")
       try {
@@ -956,16 +956,54 @@ hooks:
         )
         writeYaml(
           path.join(projectRoot, ".pi", "hook", "hooks.yaml"),
-          `imports:\n  - ../../shared/a.yaml\n  - ../../shared/b.yaml\nhooks: []\n`,
+          `imports: [../../shared/a.yaml, ../../shared/b.yaml]
+hooks:
+  - { id: other, event: session.created, actions: [{ notify: other }] }
+  - { id: shared, event: session.idle, actions: [{ notify: root }] }
+`,
         )
 
         const result = loadTrustedProject(projectRoot, homeDir)
-        const fired = result.errors.some(
-          (error) => error.code === "duplicate_hook_id" && error.message.includes('"shared"') && error.message.includes("a.yaml"),
-        )
-        return fired
+        const ids = getHookIds(result, "session.created")
+        const [second, root] = result.errors
+        return result.errors.length === 2 && result.errors.every((error) =>
+          error.code === "duplicate_hook_id" && error.message.includes('"shared"') && error.message.includes("a.yaml#hooks[0]"),
+        ) && second?.filePath.endsWith("b.yaml") && second.path === "hooks[0].id" &&
+          root?.filePath.endsWith("hooks.yaml") && root.path === "hooks[1].id" &&
+          ids.join(",") === "shared,other" && result.hooks.get("session.created")?.[0]?.source.filePath.endsWith("a.yaml") &&
+          !result.hooks.has("session.idle")
           ? { ok: true }
-          : { ok: false, detail: JSON.stringify(result.errors) }
+          : { ok: false, detail: JSON.stringify({ ids, errors: result.errors }) }
+      } finally {
+        cleanup(sandbox)
+      }
+    },
+  },
+  {
+    name: "replacement cannot take another active id but can retain its own",
+    run: () => {
+      const sandbox = createSandbox("replacement-id-collision")
+      try {
+        const projectRoot = path.join(sandbox, "project")
+        writeYaml(path.join(projectRoot, "base.yaml"), `hooks:
+  - { id: first, event: session.created, actions: [{ notify: first }] }
+  - { id: second, event: session.created, actions: [{ notify: second }] }
+  - { id: third, event: session.created, actions: [{ notify: third }] }
+`)
+        const root = writeYaml(path.join(projectRoot, ".pi", "hook", "hooks.yaml"), `imports: [../../base.yaml]
+hooks:
+  - { override: first, id: second, event: session.created, actions: [{ notify: collision }] }
+  - { override: second, disable: true }
+  - { override: third, id: third, event: session.created, actions: [{ notify: changed }] }
+`)
+        const result = loadTrustedProject(projectRoot, path.join(sandbox, "home"))
+        const ids = getHookIds(result, "session.created")
+        const [error] = result.errors
+        return result.errors.length === 1 && error?.code === "duplicate_hook_id" &&
+          error.filePath === root && error.path === "hooks[0].id" && ids.join(",") === "first,third" &&
+          result.hooks.get("session.created")?.[1]?.source.filePath === root
+          ? { ok: true }
+          : { ok: false, detail: JSON.stringify({ ids, errors: result.errors }) }
       } finally {
         cleanup(sandbox)
       }

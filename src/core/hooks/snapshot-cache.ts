@@ -2,7 +2,6 @@ import { createHash } from "node:crypto"
 import { readFileSync, statSync, type Stats } from "node:fs"
 
 import {
-  type HookConfig,
   type HookMap,
   type HookValidationError,
 } from "../types.js"
@@ -27,7 +26,6 @@ import {
 import {
   countHookConfigs,
   dedupeValidationErrors,
-  mergeHookMapsInto,
   parseHooksFile,
   parseHooksObject,
   resolveOverrides,
@@ -187,7 +185,7 @@ function loadDiscoveredHooksFromSnapshots(
   snapshots: readonly DiscoveredHooksFileSnapshot[],
   projectResolution: ProjectHookResolution | undefined,
 ): HookDiscoveryResult {
-  const hooks = new Map<HookConfig["event"], HookConfig[]>()
+  let hooks: HookMap = new Map()
   const errors: HookValidationError[] = []
   const advisories: string[] = []
   const sources: HookSourceSummary[] = []
@@ -211,10 +209,8 @@ function loadDiscoveredHooksFromSnapshots(
       watchPaths.add(entry.filePath)
       files.push(entry.filePath)
       const result = loadSnapshotHooksFile(entry, envelopeCache)
-      const resolved = resolveOverrides(hooks, result.overrides)
-      hooks.clear()
-      mergeHookMapsInto(hooks, resolved.hooks)
-      mergeHookMapsInto(hooks, result.hooks)
+      const resolved = resolveOverrides(hooks, result.overrides, result.hooks)
+      hooks = resolved.hooks
       errors.push(...resolved.errors)
       errors.push(...result.errors)
       advisories.push(...(result.advisories ?? []))
