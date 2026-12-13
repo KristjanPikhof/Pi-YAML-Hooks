@@ -37,6 +37,7 @@ type AutocompleteProvider = {
     prefix: string,
   ) => { lines: string[]; cursorLine: number; cursorCol: number }
   shouldTriggerFileCompletion?: (lines: string[], cursorLine: number, cursorCol: number) => boolean
+  getForceFileSuggestions?: (lines: string[], cursorLine: number, cursorCol: number) => Promise<Suggestions>
 }
 type Factory = (current: AutocompleteProvider) => AutocompleteProvider
 
@@ -649,6 +650,26 @@ hooks: []
         })
         await provider.getSuggestions(["#"], 0, 1, cancellation, (result) => { received = result })
         return { ok: provider.triggerCharacters?.[0] === "#" && received === interim }
+      }),
+  },
+  {
+    name: "preserves native OMP file completion with its original provider as receiver",
+    run: async () =>
+      await withSandbox(async (projectDir) => {
+        const ctx = makeContext({ projectDir, hasUI: true, expose: true })
+        registerHookAutocomplete(ctx as never)
+        class FileProvider {
+          #filename = "README.md"
+          getSuggestions = createNoopProvider().getSuggestions
+          applyCompletion = createNoopProvider().applyCompletion
+          async getForceFileSuggestions(lines: string[], cursorLine: number, cursorCol: number) {
+            const prefix = lines[cursorLine].slice(0, cursorCol)
+            return { prefix, items: [{ value: this.#filename, label: this.#filename }] }
+          }
+        }
+        const provider = ctx.factories[0](new FileProvider())
+        const result = await provider.getForceFileSuggestions?.(["REA"], 0, 3)
+        return { ok: result?.prefix === "REA" && result.items[0]?.value === "README.md" }
       }),
   },
   {

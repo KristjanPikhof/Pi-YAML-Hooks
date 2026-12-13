@@ -73,7 +73,6 @@ interface AutocompleteItem {
 }
 
 interface HookAutocompleteProvider {
-  triggerCharacters?: string[]
   getSuggestions(
     lines: string[],
     cursorLine: number,
@@ -81,14 +80,6 @@ interface HookAutocompleteProvider {
     // Pi passes an options object; OMP passes a signal and optional partial-results callback.
     ...hostArgs: unknown[]
   ): Promise<{ items: AutocompleteItem[]; prefix: string } | null>
-  applyCompletion(
-    lines: string[],
-    cursorLine: number,
-    cursorCol: number,
-    item: AutocompleteItem,
-    prefix: string,
-  ): { lines: string[]; cursorLine: number; cursorCol: number }
-  shouldTriggerFileCompletion?(lines: string[], cursorLine: number, cursorCol: number): boolean
 }
 
 type AutocompleteProviderFactory = (current: HookAutocompleteProvider) => HookAutocompleteProvider
@@ -294,9 +285,8 @@ function computeStatFingerprint(paths: readonly string[]): string {
 }
 
 function createHookAutocompleteProviderFactory(cwd: string): AutocompleteProviderFactory {
-  return (current: HookAutocompleteProvider): HookAutocompleteProvider => ({
-    triggerCharacters: current.triggerCharacters,
-    async getSuggestions(lines, cursorLine, cursorCol, ...hostArgs) {
+  return (current) => {
+    const getSuggestions: HookAutocompleteProvider["getSuggestions"] = async (lines, cursorLine, cursorCol, ...hostArgs) => {
       const currentSuggestions = await current.getSuggestions(lines, cursorLine, cursorCol, ...hostArgs)
       const line = lines[cursorLine] ?? ""
       if (!line.slice(0, cursorCol).startsWith("/hooks")) {
@@ -316,14 +306,19 @@ function createHookAutocompleteProviderFactory(cwd: string): AutocompleteProvide
         prefix: hookSuggestions.prefix || currentSuggestions.prefix,
         items: mergeAutocompleteItems(hookSuggestions.items, currentSuggestions.items),
       }
-    },
-    applyCompletion(lines, cursorLine, cursorCol, item, prefix) {
-      return current.applyCompletion(lines, cursorLine, cursorCol, item, prefix)
-    },
-    shouldTriggerFileCompletion(lines, cursorLine, cursorCol) {
-      return current.shouldTriggerFileCompletion?.(lines, cursorLine, cursorCol) ?? false
-    },
-  })
+    }
+
+    // Only decorate suggestions. Native file, mention and inline completion
+    // methods may use private fields, so their receiver must stay the host provider.
+    return new Proxy({ getSuggestions }, {
+      has: (_, key) => key in current,
+      get: (wrapper, key) => {
+        if (key === "getSuggestions") return wrapper.getSuggestions
+        const value = Reflect.get(current, key)
+        return typeof value === "function" ? value.bind(current) : value
+      },
+    })
+  }
 }
 
 function getHookSuggestions(
