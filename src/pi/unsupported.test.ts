@@ -3,7 +3,7 @@
 // exercise PI diagnostics through `parseHooksFile` must opt the policy in.
 import type { HookPolicy } from "../core/types.js"
 import { parseHooksFile } from "../core/load-hooks.js"
-import { ompHookPolicy } from "./unsupported.js"
+import { ompHookPolicy, piHookPolicy } from "./unsupported.js"
 
 interface Case {
   readonly name: string
@@ -13,6 +13,23 @@ interface Case {
 }
 
 const cases: Case[] = [
+  ...Object.entries({ Pi: piHookPolicy, OMP: ompHookPolicy }).map(([host, policy]): Case => ({
+    name: `${host} rejects unsupported replacements without discarding valid disables`,
+    policy,
+    yaml: `hooks:
+  - { override: deploy, event: session.idle, actions: [{ command: /deploy }] }
+  - { override: feedback, event: session.idle, runIn: main, actions: [{ notify: done }] }
+  - { override: obsolete, disable: true }
+`,
+    check: ({ errors, overrides }) => {
+      const rejected = errors.filter((error) => error.code === "unsupported_on_pi")
+      return rejected.length === 2 && rejected.some((error) => error.message.includes("command:")) &&
+        rejected.some((error) => error.message.includes("runIn: main")) &&
+        overrides.length === 1 && overrides[0]?.targetId === "obsolete" && overrides[0].disable
+        ? { ok: true }
+        : { ok: false, detail: JSON.stringify({ errors, overrides }) }
+    },
+  })),
   {
     name: "command: action → error",
     yaml: `hooks:
