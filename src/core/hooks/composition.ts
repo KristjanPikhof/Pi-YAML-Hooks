@@ -87,17 +87,10 @@ export function parseHooksObject(
   parsed.hooks.forEach((hookDefinition, index) => {
     const parsedHook = parseHookDefinition(filePath, hookDefinition, index, seenIds)
     errors.push(...parsedHook.errors)
-    if (!parsedHook.hook) {
-      if (parsedHook.override) {
-        overrides.push(parsedHook.override)
-      }
-      return
-    }
-
     if (parsedHook.override) {
       overrides.push(parsedHook.override)
-      return
     }
+    if (!parsedHook.hook) return
 
     const existing = hooks.get(parsedHook.hook.event) ?? []
     hooks.set(parsedHook.hook.event, [...existing, parsedHook.hook])
@@ -105,7 +98,12 @@ export function parseHooksObject(
 
   errors.push(...validateAsyncQueueConfigs(hooks))
 
-  const policyDiagnostics = policy.diagnose(hooks)
+  // Diagnose replacements alongside ordinary hooks, but only compose accepted
+  // replacements later, once their targets are known.
+  const replacements = overrides.flatMap(({ replacement }) => replacement ? [replacement] : [])
+  const policyDiagnostics = policy.diagnose(
+    replacements.length ? mergeHookMaps(hooks, toHookMap(replacements)) : hooks,
+  )
   for (const message of policyDiagnostics.errors) {
     errors.push({ code: "unsupported_on_pi", filePath, message })
   }
@@ -140,7 +138,7 @@ export function parseHooksObject(
 
   return {
     hooks,
-    overrides,
+    overrides: overrides.filter(({ replacement }) => !replacement || !policyDiagnostics.invalidHooks.has(replacement)),
     errors: dedupeValidationErrors(errors),
     ...(policyDiagnostics.advisories.length > 0 ? { advisories: policyDiagnostics.advisories } : {}),
     files: [filePath],

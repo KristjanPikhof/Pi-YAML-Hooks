@@ -1,4 +1,4 @@
-import { mkdtempSync, mkdirSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs"
+import { mkdtempSync, mkdirSync, realpathSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs"
 import os from "node:os"
 import path from "node:path"
 
@@ -6,9 +6,11 @@ import {
   __resetSnapshotCacheForTests,
   __snapshotCacheKeysForTests,
   __snapshotCacheSizeForTests,
+  getActiveHookPolicy,
   loadDiscoveredHooks,
   loadDiscoveredHooksSnapshot,
   parseHooksFile,
+  setActiveHookPolicy,
 } from "./load-hooks.js"
 
 interface Case {
@@ -17,7 +19,7 @@ interface Case {
 }
 
 function createSandbox(name: string): string {
-  return mkdtempSync(path.join(os.tmpdir(), `pi-yaml-hooks-${name}-`))
+  return realpathSync.native(mkdtempSync(path.join(os.tmpdir(), `pi-yaml-hooks-${name}-`)))
 }
 
 function cleanup(dir: string): void {
@@ -108,6 +110,46 @@ const cases: Case[] = [
           ? { ok: true }
           : { ok: false, detail: JSON.stringify({ ids: getHookIds(result, "session.created"), errors: result.errors, files: result.files }) }
       } finally {
+        cleanup(sandbox)
+      }
+    },
+  },
+  {
+    name: "active policy rejects unsafe replacements without losing originals or valid replacement advisories",
+    run: () => {
+      const sandbox = createSandbox("replacement-policy")
+      const previous = getActiveHookPolicy()
+      try {
+        const projectRoot = path.join(sandbox, "project")
+        writeYaml(path.join(projectRoot, "base.yaml"), `hooks:
+  - { id: keep, event: session.created, actions: [{ notify: base }] }
+  - { id: change, event: session.created, actions: [{ notify: old }] }
+`)
+        const root = writeYaml(path.join(projectRoot, ".pi", "hook", "hooks.yaml"), `imports: [../../base.yaml]
+hooks:
+  - { override: keep, event: session.created, actions: [{ command: unsupported }] }
+  - { override: change, id: new, event: session.created, scope: child, actions: [{ notify: new }] }
+`)
+        setActiveHookPolicy({
+          diagnose: (hooks) => {
+            const candidates = hooks.get("session.created") ?? []
+            const invalid = candidates.filter((hook) => hook.actions.some((action) => "command" in action))
+            return {
+              invalidHooks: new Set(invalid),
+              errors: invalid.map(() => "unsupported command"),
+              advisories: candidates.filter((hook) => hook.scope === "child").map(() => "child only"),
+            }
+          },
+        })
+        const result = loadTrustedProject(projectRoot, path.join(sandbox, "home"))
+        const ids = getHookIds(result, "session.created")
+        return ids.join(",") === "keep,new" && result.errors.length === 1 &&
+          result.errors[0]?.code === "unsupported_on_pi" && result.errors[0].filePath === root &&
+          result.advisories.join(",") === "child only"
+          ? { ok: true }
+          : { ok: false, detail: JSON.stringify({ ids, errors: result.errors, advisories: result.advisories }) }
+      } finally {
+        setActiveHookPolicy(previous)
         cleanup(sandbox)
       }
     },
