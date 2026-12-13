@@ -2,7 +2,6 @@ import { statSync } from "node:fs"
 import path from "node:path"
 
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent"
-import type { AutocompleteItem, AutocompleteProvider as PiAutocompleteProvider } from "@earendil-works/pi-tui"
 
 import {
   resolveHookConfigPaths,
@@ -66,8 +65,28 @@ const LOG_OPTION_ITEMS: AutocompleteItem[] = [
   { value: "--path", label: "--path", description: "Print only the hook log file path" },
 ]
 
-type HookAutocompleteProvider = PiAutocompleteProvider & {
-  shouldTriggerFileCompletion?: (lines: string[], cursorLine: number, cursorCol: number) => boolean
+// OMP rejects even type-only Pi TUI imports, and older Pi SDKs lack the provider factory.
+interface AutocompleteItem {
+  value: string
+  label: string
+  description?: string
+}
+
+interface HookAutocompleteProvider {
+  getSuggestions(
+    lines: string[],
+    cursorLine: number,
+    cursorCol: number,
+    options: { signal: AbortSignal; force?: boolean },
+  ): Promise<{ items: AutocompleteItem[]; prefix: string } | null>
+  applyCompletion(
+    lines: string[],
+    cursorLine: number,
+    cursorCol: number,
+    item: AutocompleteItem,
+    prefix: string,
+  ): { lines: string[]; cursorLine: number; cursorCol: number }
+  shouldTriggerFileCompletion?(lines: string[], cursorLine: number, cursorCol: number): boolean
 }
 
 type AutocompleteProviderFactory = (current: HookAutocompleteProvider) => HookAutocompleteProvider
