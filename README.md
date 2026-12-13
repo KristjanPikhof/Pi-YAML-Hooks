@@ -64,7 +64,7 @@ See [examples](./docs/examples.md) for copyable hooks and [the reference](./docs
 
 | Host | Global root | Project root |
 |---|---|---|
-| Pi | `~/.pi/agent/hook/hooks.yaml` | `<project>/.pi/hook/hooks.yaml` |
+| Pi default profile | `~/.pi/agent/hook/hooks.yaml` | `<project>/.pi/hook/hooks.yaml` |
 | OMP default profile | `~/.omp/agent/hook/hooks.yaml` | `<project>/.omp/hook/hooks.yaml` |
 | OMP named profile | `~/.omp/profiles/<profile>/agent/hook/hooks.yaml` | `<project>/.omp/hook/hooks.yaml` |
 
@@ -91,9 +91,7 @@ Root files may import other YAML files. Global imports, package imports, and pro
 - Node.js `>=22.19.0`
 - `bash` on `PATH`
 
-The compatibility matrix tests exact Pi SDK pairs `0.74.0`, `0.79.3`, `0.80.10`, `0.84.1`, `0.85.1`, and `0.86.1`. Runtime smoke testing uses Pi `0.86.1`. OMP compile, test, and runtime rows cover exact `17.0.1`, `17.2.12`, and `18.2.6`. The `0.74.0` and `0.79.3` rows are the supported floor. These are verified versions, not an open-ended support range.
-
-Windows is unsupported.
+The [compatibility matrix](./docs/maintaining.md#host-matrix) covers seven exact Pi SDK pairs and four OMP pairs, including Pi `1.10.0` and OMP `19.6.0`. Both passed native installation and runtime checks. OMP `19.6.0` requires Bun `>=1.4.4`. Windows is unsupported.
 
 ## Documentation
 

@@ -31,13 +31,13 @@ npm run compat:host-matrix
 
 The matrix verifies:
 
-- exact Pi SDK pairs `0.74.0`, `0.79.3`, `0.80.10`, `0.84.1`, `0.85.1`, and `0.86.1`
-- exact OMP SDK pairs `17.0.1`, `17.2.12`, and `18.2.6`
+- exact Pi SDK pairs `0.74.0`, `0.79.3`, `0.80.10`, `0.84.1`, `0.85.1`, `0.86.1`, and `1.10.0`
+- exact OMP SDK pairs `17.0.1`, `17.2.12`, `18.2.6`, and `19.6.0`
 - typecheck and all discovered internal tests for each row
 - OMP runtime smoke on every supported row
 - native package manifests, exports, packed files, cleanup, and lockfile drift
 
-The workflow uses temporary copies and isolated home and npm state. A pass does not mutate the working checkout's package files.
+Keep Pi `0.74.0` and `0.79.3` as the supported floor. The rows verify exact pairs, not every intervening version. The workflow uses temporary copies and isolated home and npm state. A pass does not mutate the working checkout's package files.
 
 ## Runtime smokes
 
@@ -50,7 +50,9 @@ bash scripts/smoke/omp-runtime-smoke.sh
 
 These scripts verify native package discovery instead of manual extension paths. Together they cover config and trust paths, tool and lifecycle events, prompt behavior, diagnostics, UI degradation, TUI autocomplete, opt-in human bash interception, logs, package state, and cleanup.
 
-The Pi smoke uses exact `0.86.1` host and SDK evidence, including an isolated `--no-builtin-tools` process. It resolves the host version by walking up from the CLI entry to its package root, so both npm-global and Homebrew installs work. Override the target with `PI_TARGET_VERSION` when pinning a different row. The host matrix runs OMP smoke against exact `17.0.1`, `17.2.12`, and `18.2.6` rows; `OMP_EXPECTED_VERSION` selects the row.
+The Pi smoke defaults to `1.10.0`. It runs with a non-default agent directory, checks `--agent-dir` precedence on Pi `1.7` and later, and starts an isolated `--no-builtin-tools` process. It finds the package root from the CLI entry for npm-global and Homebrew installs. To check a different row, put the matching Pi CLI on `PATH` and set `PI_TARGET_VERSION`.
+
+The OMP smoke defaults to `19.6.0` (Bun `>=1.4.4`). The host matrix selects each OMP row with `OMP_EXPECTED_VERSION`. The isolated TUI skips onboarding and checks hook completion and refresh without linking a Pi TUI package.
 
 ## Widen compatibility claims
 
@@ -63,7 +65,7 @@ Do not widen a host claim from typecheck alone. For each new exact host line:
 5. Exercise lifecycle, tool, prompt, diagnostics, RPC, headless behavior, TUI autocomplete, and cleanup.
 6. Record exact versions and results with the release or pull request.
 
-`npm run compat:sdk-matrix:future` is advisory. A pass does not widen support by itself.
+`npm run compat:sdk-matrix:future` adds the npm `latest` tag to the Pi rows. It is advisory, even when `latest` resolves to a newer version than the development pins.
 
 ## Package checks
 
