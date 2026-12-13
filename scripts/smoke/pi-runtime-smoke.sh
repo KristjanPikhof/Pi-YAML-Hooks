@@ -6,7 +6,7 @@ VALID_FIXTURE="$ROOT_DIR/scripts/smoke/pi-runtime-smoke-hooks.yaml"
 INVALID_FIXTURE="$ROOT_DIR/scripts/smoke/pi-runtime-smoke-invalid-hooks.yaml"
 MODE="manual"
 MANUAL_DIR=""
-PI_TARGET_VERSION="${PI_TARGET_VERSION:-0.86.1}"
+PI_TARGET_VERSION="${PI_TARGET_VERSION:-1.10.0}"
 
 case "${1:-}" in
   --automated)
@@ -260,7 +260,14 @@ const args = [
   "--no-context-files",
 ];
 if (mode === "no-builtins") args.push("--no-builtin-tools");
-const child = spawn(piBin, args, { cwd: projectDir, env: process.env, stdio: ["pipe", "pipe", "pipe"] });
+const env = { ...process.env };
+// Pi 1.7+ must prefer the CLI profile over a conflicting environment value.
+const [major, minor] = env.SMOKE_PI_VERSION.split(".").map(Number);
+if (major > 1 || (major === 1 && minor >= 7)) {
+  args.unshift("--agent-dir", env.PI_CODING_AGENT_DIR);
+  env.PI_CODING_AGENT_DIR = `${env.HOME}/unused-agent`;
+}
+const child = spawn(piBin, args, { cwd: projectDir, env, stdio: ["pipe", "pipe", "pipe"] });
 
 let nextId = 0;
 let stdoutBuffer = "";
@@ -611,7 +618,7 @@ run_automated() {
   smoke_root="$(mktemp -d "${TMPDIR:-/tmp}/pi-yaml-hooks-pi-automated.XXXXXX")"
   smoke_root="$(cd "$smoke_root" && pwd -P)"
   local isolated_home="$smoke_root/home"
-  local agent_dir="$isolated_home/.pi/agent"
+  local agent_dir="$smoke_root/active-agent"
   local project_dir="$smoke_root/project"
   local global_config="$agent_dir/hook/hooks.yaml"
   local project_config="$project_dir/.pi/hook/hooks.yaml"
@@ -835,6 +842,7 @@ EOF
   write_rpc_driver "$rpc_driver"
   local common_env=(
     "${isolated_env[@]}"
+    SMOKE_PI_VERSION="$pi_version"
     PI_YAML_HOOKS_DEBUG=1
     PI_YAML_HOOKS_ENABLE_USER_BASH=1
     PI_OFFLINE=1
@@ -1049,6 +1057,14 @@ NODE
     assert_contains "$events_file" "tui-user-bash"
     interactive_row="PASS: PTY/TUI completed /hooks-st to /hooks-status"
   fi
+
+  local inactive_dir
+  for inactive_dir in "$isolated_home/.pi/agent" "$isolated_home/unused-agent"; do
+    assert_not_contains "$combined_host_output" "$inactive_dir/hook/hooks.yaml"
+    [[ ! -e "$inactive_dir/trusted-projects.json" ]] || fail "trust leaked into $inactive_dir"
+    [[ ! -e "$inactive_dir/logs/pi-yaml-hooks.ndjson" ]] || fail "log leaked into $inactive_dir"
+    [[ ! -e "$inactive_dir/settings.json" ]] || fail "settings leaked into $inactive_dir"
+  done
 
   real_home_after="$(snapshot_pi_mutation_surfaces "$real_home")"
   [[ "$real_home_before" == "$real_home_after" ]] || fail "real HOME Pi mutation surfaces changed"
