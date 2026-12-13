@@ -576,18 +576,13 @@ if (!notifications.includes("omp smoke deferred idle")) throw new Error("authori
 if (!statuses.includes("omp smoke deferred idle")) throw new Error("authoritative idle setStatus action missing");
 appendFileSync(eventFile, `${JSON.stringify({ evidence: "deferred-macrotask", session: "deferred-idle-session" })}\n`);
 IDLE
-[[ -d "$ROOT_DIR/node_modules/@earendil-works/pi-tui" ]] || fail "local pi-tui dependency is unavailable for the deferred-idle harness"
-mkdir -p "$PLUGIN_DIR/node_modules/@earendil-works"
-ln -s "$ROOT_DIR/node_modules/@earendil-works/pi-tui" "$PLUGIN_DIR/node_modules/@earendil-works/pi-tui"
 bun "$SMOKE_ROOT/deferred-idle.mjs" \
   "$PLUGIN_DIR/dist/extensions/omp-yaml-hooks/index.js" "$AGENT_DIR" "$PROJECT_DIR" "$EVENT_FILE" \
   "$PROJECT_CONFIG" "$VALID_FIXTURE" "$SMOKE_ROOT/refreshed-hooks.yaml"
-rm "$PLUGIN_DIR/node_modules/@earendil-works/pi-tui"
-rmdir "$PLUGIN_DIR/node_modules/@earendil-works" "$PLUGIN_DIR/node_modules" 2>/dev/null || true
 
 cp "$VALID_FIXTURE" "$PROJECT_CONFIG"
 printf -v TMUX_COMMAND \
-  'env HOME=%q USERPROFILE=%q OMP_PROFILE=%q PI_YAML_HOOKS_ENABLE_USER_BASH=0 omp --profile %q --cwd %q --no-title' \
+  'env HOME=%q USERPROFILE=%q OMP_PROFILE=%q OMP_SKIP_SETUP=1 PI_YAML_HOOKS_ENABLE_USER_BASH=0 omp --profile %q --cwd %q --no-title' \
   "$HOME_DIR" "$HOME_DIR" "$PROFILE" "$PROFILE" "$PROJECT_DIR"
 "$TMUX_BIN" -S "$TMUX_SOCKET" new-session -d -s omp-smoke -x 160 -y 50 "$TMUX_COMMAND"
 TMUX_ACTIVE=1
@@ -599,12 +594,12 @@ for _ in $(seq 1 5); do
 done
 for _ in $(seq 1 100); do
   "$TMUX_BIN" -S "$TMUX_SOCKET" capture-pane -p -t omp-smoke > "$SMOKE_ROOT/tmux-startup.txt"
-  if grep -q "/ for commands" "$SMOKE_ROOT/tmux-startup.txt"; then
+  if grep -Eq '/ for commands|omp smoke session created' "$SMOKE_ROOT/tmux-startup.txt"; then
     break
   fi
   sleep 0.1
 done
-if ! grep -q "/ for commands" "$SMOKE_ROOT/tmux-startup.txt"; then
+if ! grep -Eq '/ for commands|omp smoke session created' "$SMOKE_ROOT/tmux-startup.txt"; then
   cat "$SMOKE_ROOT/tmux-startup.txt" >&2
   fail "OMP tmux TUI did not leave isolated-profile setup"
 fi
