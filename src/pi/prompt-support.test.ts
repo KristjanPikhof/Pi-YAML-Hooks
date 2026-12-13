@@ -112,7 +112,7 @@ async function invokeBeforeAgentStart(
   hasUI = true,
   basePrompt: string | string[] = "base system prompt",
   mode?: string,
-  prompt = "hi",
+  prompt: string | { messageType: "custom"; message: unknown } = "hi",
   sessionID: string | undefined = "session",
   systemPromptOptions?: { sections?: Record<string, string>; forceSystemPrompt?: string },
 ): Promise<unknown> {
@@ -135,7 +135,7 @@ async function invokeBeforeAgentStart(
     const r = await handler(
       {
         type: "before_agent_start",
-        prompt,
+        ...(typeof prompt === "string" ? { prompt } : prompt),
         systemPrompt: basePrompt,
         ...(systemPromptOptions ? { systemPromptOptions } : {}),
       },
@@ -430,6 +430,29 @@ const cases: Case[] = [
           hostPrompt === "base prompt   \n\n  " &&
           /base prompt\n\nHook-awareness for this session:/.test(sp)
         return ok ? { ok: true } : { ok: false, detail: JSON.stringify({ hostPrompt, sp }) }
+      }),
+  },
+  {
+    name: "Pi custom turns retain awareness without dispatching user.prompt.submit",
+    run: async () =>
+      await withSandbox({ trusted: true }, async (projectDir) => {
+        let dispatched = false
+        const registry = createPromptRuntimeRegistry(async () => {
+          dispatched = true
+          return { additionalContext: ["unexpected"] }
+        })
+        const pi = createFakePi()
+        registerPromptSupport(pi as never, registry)
+        const sections: Record<string, string> = {}
+        const result = await invokeBeforeAgentStart(
+          pi, projectDir, true, "base system prompt", undefined,
+          { messageType: "custom", message: { customType: "test", content: "follow-up", display: false } },
+          "session", { sections },
+        )
+        const section = sections["pi-yaml-hooks"] ?? ""
+        return !dispatched && result === undefined && section.includes("Hook-awareness for this session:")
+          ? { ok: true }
+          : { ok: false, detail: JSON.stringify({ dispatched, result, section }) }
       }),
   },
   {
