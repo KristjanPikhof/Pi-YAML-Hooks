@@ -47,7 +47,9 @@ bash scripts/tail-hook-log.sh --file "$log" --kind action_result --level info
 bash scripts/tail-hook-log.sh --file "$log" --raw
 ```
 
-Filtering and formatting require `jq`. Unfiltered `--raw` works without it. The helper waits for a missing file unless you pass `--no-wait`. Logs rotate at 10 MiB by default and keep one `.1` backup. Review logs for private data before sharing them and turn off debug logging when you're done. See [logging options](./setup.md#environment-variables).
+Filtering and formatting require `jq`. Unfiltered `--raw` works without it. The helper waits for a missing file unless you pass `--no-wait`. Logs rotate at 10 MiB by default and keep one `.1` backup.
+
+The logger masks [sensitive argument fields](./hooks-reference.md#bash-input). For `action: modify`, look for the revised field names in `dispatch_end`. The action log omits the raw rewrite output. Commands, paths and other output can still contain private data. Review logs before sharing and turn off debug logging when you're done. See [logging options](./setup.md#environment-variables).
 
 ## Common problems
 

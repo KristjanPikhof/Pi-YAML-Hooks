@@ -44,7 +44,8 @@ export async function withActionRecursionGuard<T>(
         getPiHooksLogger().warn(
           "hook_recursion_cap",
           `Hook action recursion depth exceeded ${RECURSION_DEPTH_CAP}; skipping further nested actions.`,
-          { details: { actionKey, depth: meta.depth, cap: RECURSION_DEPTH_CAP } },
+          // The recursion key contains the full, unredacted tool arguments.
+          { details: { depth: meta.depth, cap: RECURSION_DEPTH_CAP } },
         )
       }
       return undefined

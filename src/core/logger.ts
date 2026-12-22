@@ -11,6 +11,7 @@ import {
 } from "node:fs"
 import path from "node:path"
 import { getHookHostProfile } from "./host-profile.js"
+import { redactSensitiveField } from "./session-state.js"
 
 export type PiHooksLogLevel = "error" | "warn" | "info" | "debug"
 
@@ -369,7 +370,7 @@ function resolveLogFilePath(agentDir = getHookHostProfile().agentDir): string {
 }
 
 function serializeLogEntry(entry: PiHooksLogEntry): string {
-  return JSON.stringify(sanitizeValue(entry, 0))
+  return JSON.stringify(sanitizeValue(entry, 0), redactSensitiveField)
 }
 
 function sanitizeValue(value: unknown, depth: number): unknown {

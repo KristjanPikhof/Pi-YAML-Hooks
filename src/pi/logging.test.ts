@@ -3,6 +3,7 @@ import os from "node:os"
 import path from "node:path"
 
 import { getPiHooksLogFilePath, getPiHooksLogger, resetPiHooksLoggerForTests } from "../core/logger.js"
+import { parseHooksFile } from "../core/load-hooks.js"
 import { createHooksRuntime } from "../core/runtime.js"
 import type { BashExecutionRequest, BashHookResult } from "../core/bash-types.js"
 import type { HookAction, HookMap, HostAdapter, HostDeliveryResult } from "../core/types.js"
@@ -89,6 +90,32 @@ function readLogLines(logFile: string): string[] {
 }
 
 const cases: Case[] = [
+  {
+    name: "debug logs redact tool input, follow-up arguments and rewrite output without changing delivery",
+    run: async () => withDebugLog(async (logFile) => {
+      const host = createFakeHost()
+      let delivered = ""
+      const runtime = createHooksRuntime({ ...host, sendPrompt: (_id, prompt) => { delivered = prompt } }, {
+        directory: "/repo",
+        hooks: parseHooksFile("hooks.yaml", `hooks:
+  - event: tool.before.read
+    action: modify
+    actions: [{ bash: redirect }]
+  - event: tool.after.read
+    actions: [{ tool: { name: read, args: { auth: fixture-followup, path: safe.ts } } }]`).hooks,
+        executeBash: async request => ({
+          ...await host.runBash(request),
+          stdout: JSON.stringify({ tool_args: { private_key: "fixture-rewrite" } }),
+        }),
+      })
+      const call = { tool: "read", sessionID: "s1", callID: "c1" }
+      const args = { path: "safe.ts", items: [{ Token: "fixture-input" }] }
+      await runtime["tool.execute.before"](call, { args })
+      await runtime["tool.execute.after"]({ ...call, args })
+      const log = readLogLines(logFile).join("\n")
+      return { ok: delivered.includes("fixture-followup") && log.includes("safe.ts") && log.includes("[REDACTED]") && !log.includes("fixture-") }
+    }),
+  },
   {
     name: "logs exact follow-up prompt for tool actions",
     run: async () => withDebugLog(async (logFile) => {

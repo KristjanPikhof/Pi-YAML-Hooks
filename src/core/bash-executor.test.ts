@@ -302,6 +302,25 @@ const cases: Case[] = [
     },
   },
   {
+    name: "failed pre-tool hooks report diagnostics without printing a partial rewrite",
+    run: async () => {
+      const previous = console.error
+      const messages: string[] = []
+      console.error = message => messages.push(String(message))
+      try {
+        const result = await executeBashHook({
+          command: `printf '{"tool_args":{"private_key":"fixture-%s"}}' marker; echo invalid >&2; exit 1`,
+          projectDir: process.cwd(),
+          context: { session_id: "s", event: "tool.before.write", cwd: process.cwd() },
+        })
+        const diagnostic = messages.join("\n")
+        return { ok: result.stdout.includes("fixture-marker") && diagnostic.includes('stderr="invalid"') && !diagnostic.includes("fixture-marker") }
+      } finally {
+        console.error = previous
+      }
+    },
+  },
+  {
     name: "stdin context serializer truncates oversized payloads with marker",
     run: async () => {
       const huge = "x".repeat(2_000_000) // ~2 MiB string field

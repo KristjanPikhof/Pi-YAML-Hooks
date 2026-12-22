@@ -22,7 +22,7 @@ import type {
   RuntimeActionContext,
 } from "../runtime.js"
 import { withActionRecursionGuard } from "./recursion-guard.js"
-import { sanitizeToolArgsForSerialization, type SessionStateStore } from "../session-state.js"
+import { redactSensitiveField, sanitizeToolArgsForSerialization, type SessionStateStore } from "../session-state.js"
 import { DEFAULT_BASH_TIMEOUT, type BashExecutionRequest, type BashHookResult } from "../bash-types.js"
 import type {
   HookAction,
@@ -164,7 +164,9 @@ const handleTool: ActionHandler = async ({
       return { blocked: false }
     }
 
-    const prompt = `Use the ${action.tool.name} tool with these arguments: ${JSON.stringify(action.tool.args ?? {})}`
+    const prefix = `Use the ${action.tool.name} tool with these arguments: `
+    const args = action.tool.args ?? {}
+    const prompt = prefix + JSON.stringify(args)
     const actionKey = `${event}:${targetSessionID}:tool:${sourceFilePath}:${JSON.stringify(action.tool)}`
     let delivery: HostDeliveryResult = { status: "accepted" }
     await withActionRecursionGuard(actionRecursionGuards, actionKey, async () => {
@@ -172,8 +174,8 @@ const handleTool: ActionHandler = async ({
     })
     const deliveryDetails = {
       targetSessionID,
-      prompt,
-      args: action.tool.args ?? {},
+      prompt: logger.enabled ? prefix + JSON.stringify(args, redactSensitiveField) : undefined,
+      args,
       ...(delivery.reason ? { reason: delivery.reason } : {}),
       ...(delivery.details ? delivery.details : {}),
     }
@@ -488,7 +490,8 @@ const handleBash: ActionHandler = async ({
       exitCode: result.exitCode,
       blocking: result.blocking,
       durationMs: result.durationMs,
-      stdout: redactSensitiveContent(result.stdout),
+      // Rewrites can contain raw credentials. The dispatch log records the revised keys.
+      stdout: behavior === "modify" ? undefined : redactSensitiveContent(result.stdout),
       stderr: redactSensitiveContent(result.stderr),
     },
   })
