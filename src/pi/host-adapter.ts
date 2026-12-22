@@ -101,9 +101,13 @@ export function createHostAdapter(
       }
 
       const mode = (getContext() as { mode?: unknown } | undefined)?.mode;
-      if ((mode === "print" || mode === "json") && event === "session.created") {
+      if ((mode === "print" || mode === "json") &&
+          (event === "session.created" || (isOmp && event === "session.idle"))) {
         if (!warnedPromptSkips.has(event)) {
-          console.warn(`[pi-yaml-hooks] Skipped tool: on ${event} in ${mode} mode. Use user.prompt.submit for initial context.`);
+          const advice = event === "session.created"
+            ? "Use user.prompt.submit for initial context."
+            : "Use tool.after.* for in-turn prompts or bash: for direct work.";
+          console.warn(`[pi-yaml-hooks] Skipped tool: on ${event} in ${mode} mode. ${advice}`);
           warnedPromptSkips.add(event);
         }
         return { status: "degraded", reason: "one_shot_mode" };
