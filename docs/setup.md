@@ -156,7 +156,7 @@ Set these in the shell that launches Pi or OMP. For example, `PI_YAML_HOOKS_DEBU
 | `PI_YAML_HOOKS_ENV_ALLOWLIST` | Comma-separated inherited names, for example `PATH,HOME,LANG`. Include `PATH` and `HOME` if your scripts need them. The extension adds hook context separately. |
 | `PI_YAML_HOOKS_ASYNC_MAX_PENDING` | Set the pending limit per async queue; default is `1000` |
 | `PI_YAML_HOOKS_ASYNC_WATCHDOG_MS` | Log a warning when an async run exceeds this time; it does not cancel the run |
-| `PI_YAML_HOOKS_CONFIRM_AUTO_APPROVE=1` | Approve `confirm:` without UI; intended for tests |
+| `PI_YAML_HOOKS_CONFIRM_AUTO_APPROVE=1` | Auto-approve `tool.before.*` confirmations in headless tests only. Never applies to RPC |
 | `PI_YAML_HOOKS_ALLOW_GLOBAL_IMPORTS=1` | Allow imports from a global root file |
 | `PI_YAML_HOOKS_ALLOW_PACKAGE_IMPORTS=1` | Allow package imports through Node resolution |
 | `PI_YAML_HOOKS_ALLOW_PROJECT_IMPORTS_OUTSIDE_TRUST_ANCHOR=1` | Allow project imports outside the trusted anchor |

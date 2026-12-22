@@ -175,6 +175,10 @@ The current matching Pi or OMP session receives a follow-up prompt asking it to 
 
 Pi and older OMP versions queue a normal follow-up. OMP `18` and later use `aside`: the message arrives at the next step boundary during a turn and can start a new turn when idle. Use a [path condition](#conditions) on idle follow-ups so an unchanged session doesn't keep requesting work.
 
+In print and JSON modes, both hosts skip `tool:` at `session.created` so the user's request goes first. Use [`user.prompt.submit`](#prompt-context) to add context to that request. OMP also skips one-shot `session.idle` follow-ups. Pi can deliver them. The extension warns once for each skipped event.
+
+Use `tool.after.*` for a follow-up during a turn. In the TUI and RPC, startup and idle follow-ups can also reach the model. The extension skips `tool:` during `session.deleted`.
+
 The host receives the original `args`, including any secrets. Keep credentials out of prompts. The extension masks sensitive fields in its own [debug log](./debugging-hooks.md#trace-one-hook).
 
 ### `notify`
@@ -197,7 +201,11 @@ actions:
       message: "Approve this bash call."
 ```
 
-`message` is required. A rejection or confirmation error blocks a `tool.before.*` call. Without UI, confirmation denies unless `PI_YAML_HOOKS_CONFIRM_AUTO_APPROVE=1` is set.
+`message` is required. Put [approval before the tool](./examples.md#confirm-every-bash-tool-call) to prevent a call. A refusal, timeout, UI error or unavailable dialog blocks the call. The [headless test opt-in](./setup.md#environment-variables) applies only to pre-tool confirmation without UI in non-RPC sessions.
+
+Other valid placements still load with an advisory. If you decline after a write, the file stays on disk. The rest of that hook is skipped, including any later Bash actions. Other hooks still run. A timeout or unavailable dialog has the same effect.
+
+At RPC startup, Pi skips the dialog and the rest of that hook. OMP can ask the client for approval. Neither host waits for approval at RPC shutdown. A disconnect never counts as approval.
 
 ### `setStatus`
 

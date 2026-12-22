@@ -36,7 +36,9 @@ hooks:
           message: "Approve this bash tool call."
 ```
 
-Ask the agent to run `pwd`. Reject the first request and approve the next. Without a confirmation UI the call is denied by default. Human `!` commands need a [separate opt-in](./hooks-reference.md#optional-human-bash-interception).
+Ask the agent to run `pwd` twice. Decline the first request and approve the second. Only the second runs. Reading a file with `read` needs no approval from this hook. Without a confirmation UI the call is denied by default. Human `!` commands need a [separate opt-in](./hooks-reference.md#optional-human-bash-interception).
+
+For write approval, put `confirm:` on `tool.before.write`. On `tool.after.write`, declining skips later actions in that hook and leaves the file in place. See [confirmation and RPC limits](./hooks-reference.md#confirm).
 
 ## Block a destructive command
 
@@ -208,7 +210,7 @@ hooks:
             command: "npm test"
 ```
 
-The current matching session receives a prompt asking it to run `npm test`. The agent decides whether to do it. Replace the command with your project's test command. To execute it directly, use a [Bash action](./hooks-reference.md#bash).
+Changing `package.json` sends a prompt to the current matching Pi or OMP session asking it to run `npm test`. Editing only `README.md` sends nothing. The agent decides whether to do it. Replace the command with your project's test command. To execute it directly, use a [Bash action](./hooks-reference.md#bash).
 
 ## Notify when a turn settles
 
