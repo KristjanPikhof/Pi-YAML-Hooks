@@ -12,7 +12,6 @@ interface PendingToolCallEntry extends PendingToolCall {
 interface SessionRecord {
   parentID?: string | null
   rootSessionID?: string
-  deleted: boolean
   /**
    * Map keyed by serialized FileChange; insertion order is preserved (V8 spec).
    * Replaces the prior `changes[]` + `changeKeys` Set pair so dedupe is O(1)
@@ -60,10 +59,10 @@ export class SessionStateStore {
   }
 
   rememberSession(sessionID: string, parentID?: string | null): void {
-    const record = this.getOrCreateSession(sessionID)
-    record.deleted = false
+    this.deletedTombstones.delete(sessionID)
 
     if (parentID !== undefined) {
+      const record = this.getOrCreateSession(sessionID)
       record.parentID = parentID
       record.rootSessionID = parentID ? this.sessions.get(parentID)?.rootSessionID : sessionID
     }
@@ -87,17 +86,12 @@ export class SessionStateStore {
     sessionID: string,
     resolveParentID: (sessionID: string) => Promise<string | null | undefined>,
   ): Promise<string> {
-    return this.resolveRootSessionID(sessionID, resolveParentID, new Set(), true)
+    // Scoped cleanup still needs ancestry. Resolve it without allocating
+    // another session record after cleanup has removed the original.
+    return this.resolveRootSessionID(sessionID, resolveParentID, new Set(), !this.isDeleted(sessionID))
   }
 
   isDeleted(sessionID: string): boolean {
-    // P1 #11: After deleteSession() removes the entry, lookups should still
-    // report the session as deleted (best-effort). The tombstone set keeps a
-    // small bounded record of recently-deleted ids without retaining full
-    // SessionRecord objects.
-    if (this.sessions.has(sessionID)) {
-      return this.sessions.get(sessionID)?.deleted ?? false
-    }
     return this.deletedTombstones.has(sessionID)
   }
 
@@ -181,6 +175,8 @@ export class SessionStateStore {
   }
 
   addFileChanges(sessionID: string, changes: Iterable<FileChange>): void {
+    // Still dispatch the result, but don't carry it into a later visit.
+    if (this.isDeleted(sessionID)) return
     const record = this.getOrCreateSession(sessionID)
     for (const change of changes) {
       const key = serializeFileChange(change)
@@ -250,33 +246,24 @@ export class SessionStateStore {
   private getOrCreateSession(sessionID: string): SessionRecord {
     let record = this.sessions.get(sessionID)
     if (!record) {
-      record = { deleted: false, changes: new Map(), replayedDuringIdleKeys: new Set() }
+      record = { changes: new Map(), replayedDuringIdleKeys: new Set() }
       this.sessions.set(sessionID, record)
     }
     return record
   }
 
-  /**
-   * Walks `parentID` chain to the root session id. Caches the result on the
-   * caller's session record only; intermediate parent records are NOT
-   * mutated when reached transitively (P1-6). Previously every parent on the
-   * walk got a `getOrCreateSession` call, which would resurrect a deleted
-   * session (or invent one that PI never told us about) just because we
-   * traversed through it. The fix is to read parent records when they exist
-   * and otherwise treat the parent chain as opaque, only resolving via the
-   * host adapter without writing through.
-   */
+  /** Walk existing parent records without creating records for missing ancestors. */
   private async resolveRootSessionID(
     sessionID: string,
     resolveParentID: (sessionID: string) => Promise<string | null | undefined>,
     visited: Set<string>,
-    isOriginalCaller: boolean,
+    cacheSession: boolean,
   ): Promise<string> {
     if (visited.has(sessionID)) {
       // Cycle: treat the cycle entry point as its own root. Only the
       // original caller may write the cached value; intermediate parents
       // are read-only.
-      if (isOriginalCaller) {
+      if (cacheSession) {
         const record = this.getOrCreateSession(sessionID)
         record.rootSessionID = sessionID
       }
@@ -285,11 +272,7 @@ export class SessionStateStore {
 
     visited.add(sessionID)
 
-    // For the original caller we may create the record (it represents the
-    // session we are evaluating, so it must exist anyway). For transitive
-    // parent walks we only read.
-    const existing = this.sessions.get(sessionID)
-    const record = isOriginalCaller ? this.getOrCreateSession(sessionID) : existing
+    const record = cacheSession ? this.getOrCreateSession(sessionID) : this.sessions.get(sessionID)
 
     let parentID = record?.parentID
     if (parentID === undefined) {
@@ -351,73 +334,33 @@ function serializeFileChange(change: FileChange): string {
   return `${change.operation}:${change.path}`
 }
 
-/**
- * P3 secret hygiene: redact known-sensitive keys from a tool_args object
- * before serialise. Returns a shallow-cloned object with sensitive values
- * replaced by `"[REDACTED]"`. Recursive over nested objects/arrays.
- */
-const SENSITIVE_KEY_PATTERNS: readonly RegExp[] = [
-  /^password$/i,
-  /^token$/i,
-  /^api[_-]?key$/i,
-  /^secret$/i,
-  /^authorization$/i,
-  /^auth$/i,
-  /^private[_-]?key$/i,
-  /^bearer$/i,
-]
-
-const REDACTED = "[REDACTED]"
+const SENSITIVE_KEY = /^(?:password|token|api[_-]?key|secret|authorization|auth|private[_-]?key|bearer)$/i
 const TOOL_ARGS_MAX_BYTES = 64 * 1024
 const TOOL_ARGS_TRUNCATED_PLACEHOLDER = "[pi-yaml-hooks: tool_args truncated]"
 
-function isSensitiveKey(key: string): boolean {
-  return SENSITIVE_KEY_PATTERNS.some((pattern) => pattern.test(key))
+/** JSON replacer for Bash input and diagnostics. Visit every field that would be serialized. */
+export function redactSensitiveField(key: string, value: unknown): unknown {
+  return SENSITIVE_KEY.test(key) ? "[REDACTED]" : value
 }
 
-function redactValue(value: unknown, depth: number): unknown {
-  if (depth > 8) {
-    return value
-  }
-  if (Array.isArray(value)) {
-    return value.map((item) => redactValue(item, depth + 1))
-  }
-  if (value && typeof value === "object") {
-    const out: Record<string, unknown> = {}
-    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
-      out[k] = isSensitiveKey(k) ? REDACTED : redactValue(v, depth + 1)
-    }
-    return out
-  }
-  return value
-}
-
-/**
- * Returns a shallow-cloned tool_args with sensitive keys redacted and the
- * total JSON-serialized size capped at `TOOL_ARGS_MAX_BYTES` (64 KiB). If
- * the JSON exceeds the cap the result collapses to a single-key placeholder
- * indicating truncation.
- */
+/** Return the redacted JSON copy, or a marker if it can't be sent to a hook. */
 export function sanitizeToolArgsForSerialization(
   toolArgs: Record<string, unknown> | undefined,
 ): Record<string, unknown> | undefined {
   if (!toolArgs) {
     return toolArgs
   }
-  const redacted = redactValue(toolArgs, 0) as Record<string, unknown>
-  let json: string
   try {
-    json = JSON.stringify(redacted)
+    const json = JSON.stringify(toolArgs, redactSensitiveField)
+    const bytes = Buffer.byteLength(json, "utf8")
+    if (bytes <= TOOL_ARGS_MAX_BYTES) return JSON.parse(json)
+    return {
+      _pi_hooks_tool_args_truncated: true,
+      _pi_hooks_tool_args_original_byte_length: bytes,
+      _pi_hooks_tool_args_max_byte_length: TOOL_ARGS_MAX_BYTES,
+      note: TOOL_ARGS_TRUNCATED_PLACEHOLDER,
+    }
   } catch {
     return { _pi_hooks_tool_args_unserialisable: true }
-  }
-  if (Buffer.byteLength(json, "utf8") <= TOOL_ARGS_MAX_BYTES) {
-    return redacted
-  }
-  return {
-    _pi_hooks_tool_args_truncated: true,
-    _pi_hooks_tool_args_original_byte_length: Buffer.byteLength(json, "utf8"),
-    _pi_hooks_tool_args_max_byte_length: TOOL_ARGS_MAX_BYTES,
-    note: TOOL_ARGS_TRUNCATED_PLACEHOLDER,
   }
 }

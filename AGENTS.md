@@ -5,9 +5,9 @@ Agent contract for `pi-yaml-hooks`. Facts only; tutorials in `docs/`.
 ## Facts
 
 - Runtime: one `pi-yaml-hooks` package with native Pi and OMP extension entries. Type-only `pi-yaml-hooks/types` exports `HookConfig`, `HookEvent`, `BashHookContext`, `BashSessionMetadata`, `SessionDeletedReason`; smoke: `src/public-types-smoke.test.ts`.
-- Package engine: Node `>=22.19.0`; macOS/Linux only (`src/pi/register-adapter.ts` guards win32). OMP `19.6.0` requires Bun `>=1.4.4`; runtime smokes verified with Bun `1.4.5`.
-- Pi host peers: `@earendil-works/pi-coding-agent` + `@earendil-works/pi-tui` as optional `*`; dev-pinned at `1.10.0`. Exact SDK rows: `0.74.0`, `0.79.3`, `0.80.10`, `0.84.1`, `0.85.1`, `0.86.1`, `1.10.0`. Keep `0.74.0`/`0.79.3` as the supported floor. Native smoke target: `1.10.0`, including `--agent-dir` and `--no-builtin-tools`.
-- OMP host peers: `@oh-my-pi/pi-coding-agent` + `@oh-my-pi/pi-tui` as optional `*`; dev-pinned at `19.6.0`. Exact compile and runtime rows: `17.0.1`, `17.2.12`, `18.2.6`, `19.6.0`.
+- Package engine: Node `>=22.19.0`; macOS/Linux only (`src/pi/register-adapter.ts` guards win32). OMP `19.8.9` requires Bun `>=1.4.4`; runtime smokes verified with Bun `1.4.5`.
+- Pi host peers: `@earendil-works/pi-coding-agent` + `@earendil-works/pi-tui` as optional `*`; dev-pinned at `1.11.0`. Exact SDK rows: `0.74.0`, `0.79.3`, `0.80.10`, `0.84.1`, `0.85.1`, `0.86.1`, `1.10.0`, `1.11.0`. Keep `0.74.0`/`0.79.3` as the supported floor. Native smoke target: `1.11.0`, including `--agent-dir` and `--no-builtin-tools`.
+- OMP host peers: `@oh-my-pi/pi-coding-agent` + `@oh-my-pi/pi-tui` as optional `*`; dev-pinned at `19.8.9`. Exact compile and runtime rows: `17.0.1`, `17.2.12`, `18.2.6`, `19.6.0`, `19.8.8`, `19.8.9`.
 - No direct `@mariozechner/*` host deps. Transitive `@mariozechner/clipboard` may appear under Pi SDK packages in `package-lock.json`.
 - `package-lock.json` is canonical; no bun.lock.
 
@@ -25,10 +25,12 @@ Agent contract for `pi-yaml-hooks`. Facts only; tutorials in `docs/`.
 
 ## Runtime contracts
 
-- Built-ins: events `tool.before.*`, `tool.after.*`, `file.changed`, `session.{created,idle,deleted}`; actions `bash`, `tool`, `notify`, `confirm`, `setStatus`; commands `/hooks-{status,validate,trust,reload,tail-log}`.
+- Built-ins: events `user.prompt.submit`, `tool.before.*`, `tool.after.*`, `file.changed`, `session.{created,idle,deleted}`; actions `bash`, `tool`, `notify`, `confirm`, `setStatus`; commands `/hooks-{status,validate,trust,reload,tail-log}`.
+- Native entries pass the running host version to shared registration. `action: modify` needs Pi `>=0.84` or OMP `>=18`; OMP `>=18` delivers `tool:` follow-ups as `aside`.
 - Diagnostics use host custom messages when available. Prompt awareness runs at agent start; Pi custom turns without a prompt skip `user.prompt.submit`.
 - `command:` actions rejected. `tool:` gives the current matching Pi or OMP session a follow-up prompt; it does not execute tools or target other sessions.
 - `runIn: main` rejected for non-`bash`; for bash it does not change process/session context. Prefer `scope` for main-vs-child routing.
+- `scope: child` matches linked sessions (Pi parent files, OMP files or IDs) and OMP events with `ctx.agent.kind === "sub"`. Keep agent identity local to the event: advisor tools can share a session ID with the main agent.
 - `action: stop` only affects `tool.before.*`; `async: true` + `action: stop` rejected at parse time and runtime warns once per source/runtime.
 - `session.deleted` is best-effort; optional host `reason` is an opaque string forwarded to the internal envelope/debug telemetry, not a closed enum or matching field.
 - UI actions gate on `ctx.hasUI` + method. RPC may expose UI; no-UI/headless degrades and `confirm` fails closed.
@@ -39,7 +41,8 @@ Agent contract for `pi-yaml-hooks`. Facts only; tutorials in `docs/`.
 ## Paths, trust, imports
 
 - Conditions: `matchesCodeFiles` legacy single-file; `matchesAnyPath` / `matchesAllPaths` only on `file.changed`, `session.idle`, `tool.after.*` when paths exist; pathless/non-mutating tools never match.
-- Mutation paths come from `src/core/tool-paths.ts`: `write|edit|multiedit|patch|apply_patch|bash`; unknown tools are pathless.
+- `src/core/tool-paths.ts` infers mutations for `write|edit|multiedit|patch|apply_patch|bash`. `src/pi/event-mappers.ts` handles reported results, including OMP `ast_edit` applied directly, by `resolve` or through Bash. Previews and discarded edits are pathless.
+- On hosts with rewrite support, later Bash actions see earlier revisions before the adapter commits them. A block discards all revisions. Human `user_bash` commands always retain their typed input.
 - One global root config + one project root config; project discovery is repo/worktree-aware, not exact-cwd-only.
 - Hook trust is separate from host package/project trust. Persistent trust uses the active Pi or OMP agent directory; OMP legacy `.pi` project fallback requires OMP trust and never inherits Pi trust. Entries are absolute canonical repo/worktree anchors.
 - Shortcuts: `/hooks-trust`, or the opt-in per-process `PI_YAML_HOOKS_TRUST_PROJECT=1`.
@@ -54,7 +57,7 @@ Agent contract for `pi-yaml-hooks`. Facts only; tutorials in `docs/`.
 - `npm test` is consumer no-op; not validation. No lint script exists.
 - Pi SDK matrix: `npm run compat:sdk-matrix` checks the exact Pi rows above; `:future` adds npm `latest` as an advisory check.
 - Dual-host gate: `npm run compat:host-matrix -- --dry-run` previews; `npm run compat:host-matrix` runs Pi/OMP compile, tests, OMP smoke, package checks, cleanup, and drift assertions.
-- Runtime smokes: `bash scripts/smoke/pi-runtime-smoke.sh --automated` and `bash scripts/smoke/omp-runtime-smoke.sh`; both use isolated native package discovery.
+- Runtime smokes: `bash scripts/smoke/pi-runtime-smoke.sh --automated` and `bash scripts/smoke/omp-runtime-smoke.sh`; both use isolated native package discovery. Default versions also run `scripts/smoke/tool-turn.mjs` with real tools and a local model stub.
 
 ## Limits, publish, docs
 

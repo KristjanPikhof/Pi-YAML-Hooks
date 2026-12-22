@@ -1,32 +1,17 @@
 # pi-yaml-hooks
 
-`pi-yaml-hooks` runs YAML-configured hooks in [Pi](https://www.npmjs.com/package/@earendil-works/pi-coding-agent) and [Oh My Pi (OMP)](https://github.com/can1357/oh-my-pi). Use it to guard tool calls, react to file and session events, add context to a prompt, or show UI feedback.
+Use the same YAML hooks in [Pi](https://github.com/earendil-works/pi) and [Oh My Pi (OMP)](https://github.com/can1357/oh-my-pi). You can ask for approval before a shell command, add project rules to a prompt, or run a check after the agent edits a file.
 
-The same package and hook format work in both hosts.
+## Try an idle notification
 
-## Quick start
+Choose your host. You need macOS or Linux, Node.js 22.19.0 or later, and `bash` on `PATH`. OMP 19.8.9 also requires Bun 1.4.4 or later.
 
-Install the package for your host:
+| Host | Install | Create this file |
+|---|---|---|
+| Pi | `pi install npm:pi-yaml-hooks` | `~/.pi/agent/hook/hooks.yaml` |
+| OMP | `omp plugin install pi-yaml-hooks` | `~/.omp/agent/hook/hooks.yaml` |
 
-```bash
-# Pi
-pi install npm:pi-yaml-hooks
-
-# OMP
-omp plugin install pi-yaml-hooks
-```
-
-Create a global hook file:
-
-```bash
-# Pi
-mkdir -p ~/.pi/agent/hook
-
-# OMP default profile
-mkdir -p ~/.omp/agent/hook
-```
-
-Save this as `~/.pi/agent/hook/hooks.yaml` for Pi or `~/.omp/agent/hook/hooks.yaml` for OMP:
+Create the parent directory if needed. If you already have a `hooks:` list, append the entry to it.
 
 ```yaml
 hooks:
@@ -36,74 +21,23 @@ hooks:
       - notify: "Agent is idle"
 ```
 
-Start the host and run:
+Start a fresh interactive session. Run `/hooks-status` to check the file path, then `/hooks-validate` to check the YAML. Send a short prompt. When the turn finishes, you should see **Agent is idle**. If it stays quiet, [trace the hook](./docs/debugging-hooks.md).
 
-```text
-/hooks-status
-```
+## Use hooks in a project
 
-The command shows which files loaded, the project trust state, and the active log path.
+Save project hooks in `.pi/hook/hooks.yaml` or `.omp/hook/hooks.yaml`. Review the YAML, imports and scripts before running `/hooks-trust` in that project. Hooks can run commands with your permissions. Pi and each OMP profile keep separate trust lists.
 
-## What you can configure
+Use the default `scope: all` for guards that should apply everywhere. A fork with a known parent matches `child`; a separate Pi process without a parent link matches `main`. [How scope works](./docs/hooks-reference.md#session-scope)
 
-| Surface | Supported values |
+## What to read next
+
+| I want to… | Guide |
 |---|---|
-| Events | `user.prompt.submit`, `tool.before.*`, `tool.after.*`, `file.changed`, `session.created`, `session.idle`, `session.deleted` |
-| Actions | `bash`, `tool`, `notify`, `confirm`, `setStatus` |
-| Conditions | `matchesCodeFiles`, `matchesAnyPath`, `matchesAllPaths` |
-| Session scope | `all`, `main`, `child` |
-| Commands | `/hooks-status`, `/hooks-validate`, `/hooks-trust`, `/hooks-reload`, `/hooks-tail-log` |
-
-`bash` actions receive JSON on stdin and `PI_*` context variables. A `tool.before.*` bash action can block a tool call by exiting with code `2`. A `user.prompt.submit` bash action can return system context for the same turn on stdout.
-
-See [examples](./docs/examples.md) for copyable hooks and [the reference](./docs/hooks-reference.md) for the full schema.
-
-## Config files and trust
-
-`pi-yaml-hooks` loads at most one global root file and one project root file.
-
-| Host | Global root | Project root |
-|---|---|---|
-| Pi default profile | `~/.pi/agent/hook/hooks.yaml` | `<project>/.pi/hook/hooks.yaml` |
-| OMP default profile | `~/.omp/agent/hook/hooks.yaml` | `<project>/.omp/hook/hooks.yaml` |
-| OMP named profile | `~/.omp/profiles/<profile>/agent/hook/hooks.yaml` | `<project>/.omp/hook/hooks.yaml` |
-
-Project hooks can execute shell commands, so they do not load until you trust the repo or worktree anchor. Run `/hooks-trust` in the matching host. Pi and OMP keep separate trust stores.
-
-Root files may import other YAML files. Global imports, package imports, and project imports outside the trust anchor each require an explicit environment opt-in. [Setup](./docs/setup.md) explains paths, trust, imports, and all environment variables.
-
-## Important behavior
-
-- `tool:` sends a follow-up prompt to the current session. It does not call a tool directly.
-- `command:` is unsupported and rejected while loading hooks.
-- `action: stop` works only on `tool.before.*`.
-- `action: modify` also works only on `tool.before.*`. A bash hook prints `{"tool_args": {...}}` on stdout to update argument fields for the current call. Hosts without argument rewriting run the original arguments and log a skip.
-- `user.prompt.submit` is synchronous, bash-only, and fail-open. It cannot rewrite or block the prompt.
-- `runIn: main` does not change bash process context. Prefer `scope` for routing.
-- UI actions run only when the current host context exposes the required UI method. `confirm` denies by default without UI.
-- `session.deleted` is best-effort. Treat its optional host reason as an opaque string.
-- Human `!` and `!!` commands are intercepted only when `PI_YAML_HOOKS_ENABLE_USER_BASH=1` is set. Trusted hooks can then read and block those commands.
-- Pi `0.86` and later append hook awareness and `user.prompt.submit` context through the host's prompt sections, which keeps the prompt cache warm. Older hosts and forced prompts use string concatenation.
-
-## Requirements and compatibility
-
-- macOS or Linux
-- Node.js `>=22.19.0`
-- `bash` on `PATH`
-
-The [compatibility matrix](./docs/maintaining.md#host-matrix) covers seven exact Pi SDK pairs and four OMP pairs, including Pi `1.10.0` and OMP `19.6.0`. Both passed native installation and runtime checks. OMP `19.6.0` requires Bun `>=1.4.4`. Windows is unsupported.
-
-## Documentation
-
-| Need | Read |
-|---|---|
-| Install, paths, trust, imports, environment | [Setup](./docs/setup.md) |
-| Events, fields, actions, payloads | [Hooks reference](./docs/hooks-reference.md) |
-| Copyable configurations | [Examples](./docs/examples.md) |
-| Diagnose loading and runtime behavior | [Debugging hooks](./docs/debugging-hooks.md) |
-| Release and compatibility checks | [Maintaining](./docs/maintaining.md) |
-
-Complete script-backed examples live in [`examples/`](./examples/).
+| Update, use a named profile or share hook files | [Setup](./docs/setup.md) |
+| Block or change a tool call, log edits or add prompt context | [Copyable examples](./docs/examples.md) and [script packs](./examples/README.md) |
+| Check an event, condition, action or JSON field | [Hooks reference](./docs/hooks-reference.md) |
+| Diagnose a missing action or invalid config | [Debugging hooks](./docs/debugging-hooks.md) |
+| Check tested Pi and OMP versions or run the tests | [Compatibility and maintenance](./docs/maintaining.md#host-matrix) |
 
 ## License
 

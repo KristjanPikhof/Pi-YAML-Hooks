@@ -9,6 +9,7 @@ import { ompHookPolicy } from "../pi/unsupported.js"
 interface OmpAgentDirCapability {
   readonly pi: {
     getAgentDir(): unknown
+    readonly VERSION?: unknown
   }
 }
 
@@ -36,7 +37,8 @@ export default function ompHooksExtension(input: unknown): void {
     throw new Error("OMP extension requires pi.pi.getAgentDir() to return an absolute agentDir path.")
   }
 
-  registerHooksExtension(pi, { kind: "omp", agentDir })
+  const version = pi.pi.VERSION
+  registerHooksExtension(pi, { kind: "omp", agentDir }, typeof version === "string" ? version : undefined)
   setActiveHookPolicy(ompHookPolicy)
 }
 

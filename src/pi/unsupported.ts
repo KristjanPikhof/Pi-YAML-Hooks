@@ -28,81 +28,23 @@ const TOOL_ACTION_ADVISORY =
 const RUN_IN_MAIN_NON_BASH_ERROR =
   "runIn: main is only supported for bash actions on PI. Remove runIn or switch to bash."
 
-const SCOPE_CHILD_ADVISORY =
-  "scope: child filters via session ancestry (parentSession). Fires only in child sessions."
-
-const PI_TOOL_NAME_NEVER_MATCH_ADVISORY =
-  "PI built-ins are bash, powershell, read, edit, write, grep, find, ls. This tool name will never match unless you install a matching custom tool."
-
-const OMP_TOOL_NAME_NEVER_MATCH_ADVISORY =
-  "OMP built-ins include read, bash, edit, ast_grep, ast_edit, ask, debug, eval, github, glob, grep, find, lsp, checkpoint, rewind, context_notes, new_context, security_scan, task, hub, todo, web_search, write, memory_edit, retain, recall, reflect, learn, manage_skill, yield, goal, and think. This tool name will never match unless you install a matching custom tool."
-
-interface ToolNameDiagnosticsPolicy {
-  readonly builtinTools: Readonly<Record<string, true>>
-  readonly neverMatchAdvisory: string
-}
-
-const PI_TOOL_NAME_POLICY: ToolNameDiagnosticsPolicy = {
-  builtinTools: {
-    bash: true,
-    powershell: true,
-    read: true,
-    edit: true,
-    write: true,
-    grep: true,
-    find: true,
-    ls: true,
-  },
-  neverMatchAdvisory: PI_TOOL_NAME_NEVER_MATCH_ADVISORY,
-}
-
-// OMP 18.2.8 canonical built-ins (dist/types/tools/builtin-names.d.ts), including
-// its hidden but tool-addressable yield, goal, and think tools. OMP 18 dropped
-// inspect_image and browser from the canonical list and added context_notes,
-// new_context, and security_scan; 18.2.7 added find. Keep this separate from PI's conservative
-// allow-list: adding OMP names to PI would suppress useful warnings for hooks
-// that can never fire there.
-//
-// inspect_image (replaced by `read <image>?q=`), browser, and computer are no
-// longer canonical built-ins in 18.2.6 (browser/computer are eval-side tools, so
-// they do not surface as top-level tool_call events). Hooks targeting them keep
-// the never-match advisory, which is the honest signal.
-const OMP_TOOL_NAME_POLICY: ToolNameDiagnosticsPolicy = {
-  builtinTools: {
-    read: true,
-    bash: true,
-    edit: true,
-    ast_grep: true,
-    ast_edit: true,
-    ask: true,
-    debug: true,
-    eval: true,
-    github: true,
-    glob: true,
-    grep: true,
-    find: true,
-    lsp: true,
-    checkpoint: true,
-    rewind: true,
-    context_notes: true,
-    new_context: true,
-    security_scan: true,
-    task: true,
-    hub: true,
-    todo: true,
-    web_search: true,
-    write: true,
-    memory_edit: true,
-    retain: true,
-    recall: true,
-    reflect: true,
-    learn: true,
-    manage_skill: true,
-    yield: true,
-    goal: true,
-    think: true,
-  },
-  neverMatchAdvisory: OMP_TOOL_NAME_NEVER_MATCH_ADVISORY,
+// Include optional built-ins: hook validation and completion can run before
+// the host activates a tool. Custom names remain valid on either host.
+export const HOST_TOOL_NAMES: Readonly<Record<UnsupportedDiagnosticsHost, readonly string[]>> = {
+  pi: [
+    "bash", "powershell", "read", "edit", "write", "grep", "find", "ls", "codemode", "tool_search",
+    "list_mcp_resources", "list_mcp_resource_templates", "read_mcp_resource",
+  ],
+  omp: [
+    "read", "bash", "edit", "ast_grep", "ast_edit", "ask", "debug", "eval", "github", "gitlab", "glob",
+    "grep", "find", "lsp", "checkpoint", "rewind", "context_notes", "new_context", "security_scan", "task",
+    "wait", "todo", "web_search", "write", "memory_edit", "retain", "recall", "reflect", "learn",
+    "manage_skill", "yield", "goal", "think", "video_read",
+    // OMP can expose these directly when the Bash command transport is off.
+    "resolve", "reject", "propose", "report_issue",
+    // The SDK registers media and autoresearch tools separately from the factory list.
+    "generate_image", "tts", "init_experiment", "run_experiment", "log_experiment", "update_notes",
+  ],
 }
 
 function prefixWithSource(hook: HookConfig, message: string): string {
@@ -165,14 +107,12 @@ export function diagnoseRunInMainNonBash(hook: HookConfig): string[] {
   return errors
 }
 
-/**
- * scope: child → advisory. Only fires in child sessions via parentSession check.
- */
-export function diagnoseScopeChild(hook: HookConfig): string[] {
-  if (hook.scope === "child") {
-    return [prefixWithSource(hook, SCOPE_CHILD_ADVISORY)]
-  }
-  return []
+export function diagnoseScopeChild(hook: HookConfig, host: UnsupportedDiagnosticsHost = "pi"): string[] {
+  if (hook.scope !== "child") return []
+  const message = host === "omp"
+    ? "scope: child matches linked sessions and events OMP identifies as subagent events."
+    : "scope: child filters via session ancestry. A separate Pi process without a parent link matches main."
+  return [prefixWithSource(hook, message)]
 }
 
 /**
@@ -199,11 +139,13 @@ export function diagnoseUnsupportedToolNameEvents(
   if (toolName === "*") {
     return []
   }
-  const policy = host === "omp" ? OMP_TOOL_NAME_POLICY : PI_TOOL_NAME_POLICY
-  if (policy.builtinTools[toolName] === true) {
+  const builtins = HOST_TOOL_NAMES[host]
+  // Older supported OMP versions used hub for background jobs.
+  if (builtins.includes(toolName) || (host === "omp" && toolName === "hub")) {
     return []
   }
-  return [prefixWithSource(hook, policy.neverMatchAdvisory)]
+  const label = host === "omp" ? "OMP built-ins include" : "PI built-ins are"
+  return [prefixWithSource(hook, `${label} ${builtins.join(", ")}. This tool name will never match unless you install a matching custom tool.`)]
 }
 
 /**
@@ -246,7 +188,7 @@ export function collectUnsupportedDiagnostics(
       }
 
       advisories.push(...diagnoseToolActions(hook))
-      advisories.push(...diagnoseScopeChild(hook))
+      advisories.push(...diagnoseScopeChild(hook, host))
       advisories.push(...diagnoseUnsupportedToolNameEvents(hook, host))
     }
   }

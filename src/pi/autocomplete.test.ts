@@ -148,6 +148,24 @@ async function withSandbox<T>(run: (projectDir: string, homeDir: string) => Prom
 const signal = () => new AbortController().signal
 
 const cases: Case[] = [
+  ...(["pi", "omp"] as const).map((kind): Case => ({
+    name: `suggests ${kind} tool events in /hooks-validate`,
+    run: () => withSandbox(async (projectDir, homeDir) => {
+      configureHookHostProfile({ kind, agentDir: path.join(homeDir, `.${kind}`, "agent") })
+      const ctx = makeContext({ projectDir, hasUI: true, expose: true })
+      registerHookAutocomplete(ctx as never)
+      const provider = ctx.factories[0](createNoopProvider())
+      const line = "/hooks-validate tool."
+      const suggestions = await provider.getSuggestions([line], 0, line.length, { signal: signal() })
+      const values = suggestions?.items.map(item => item.value) ?? []
+      const [own, other] = kind === "pi" ? ["tool_search", "wait"] : ["wait", "tool_search"]
+      return {
+        ok: ["before", "after"].every(phase => values.includes(`tool.${phase}.*`) &&
+          values.includes(`tool.${phase}.${own}`) && !values.includes(`tool.${phase}.${other}`)),
+        detail: JSON.stringify(values),
+      }
+    }),
+  })),
   {
     name: "skips registration when ctx.hasUI is false",
     run: async () =>

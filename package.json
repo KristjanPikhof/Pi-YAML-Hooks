@@ -1,6 +1,6 @@
 {
   "name": "pi-yaml-hooks",
-  "version": "2026.12.13",
+  "version": "2026.12.22",
   "description": "YAML hook automation for the Pi and OMP coding agents: tool guards, session hooks, prompts, notifications, and bash actions.",
   "author": "Kristjan Pikhof <kristjan.pikhof@gmail.com> (https://github.com/KristjanPikhof)",
   "type": "module",
@@ -116,14 +116,17 @@
     "yaml": "^2.9.0"
   },
   "overrides": {
+    "@earendil-works/pi-coding-agent": {
+      "semver": "7.8.6"
+    },
     "adm-zip": "0.6.1",
     "sharp": "0.35.4"
   },
   "devDependencies": {
-    "@earendil-works/pi-coding-agent": "1.10.0",
-    "@earendil-works/pi-tui": "1.10.0",
-    "@oh-my-pi/pi-coding-agent": "19.6.0",
-    "@oh-my-pi/pi-tui": "19.6.0",
+    "@earendil-works/pi-coding-agent": "1.11.0",
+    "@earendil-works/pi-tui": "1.11.0",
+    "@oh-my-pi/pi-coding-agent": "19.8.9",
+    "@oh-my-pi/pi-tui": "19.8.9",
     "@types/node": "^22.19.21",
     "typescript": "^5.9.3"
   },
@@ -131,7 +134,7 @@
     "@google/genai@1.52.0": false,
     "@google/genai@2.21.0": false,
     "esbuild@0.28.2": true,
-    "protobufjs@7.6.5": true,
+    "protobufjs@7.6.6": true,
     "onnxruntime-node@1.24.3": true
   }
 }

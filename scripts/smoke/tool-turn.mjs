@@ -1,0 +1,213 @@
+// Run only from the native smokes, after package discovery in their temporary HOME.
+import assert from "node:assert/strict"
+import { execFile } from "node:child_process"
+import { once } from "node:events"
+import { existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs"
+import { createServer } from "node:http"
+import path from "node:path"
+import { promisify } from "node:util"
+
+const [host, root, agentDir, mode] = process.argv.slice(2)
+assert.ok(host === "pi" || host === "omp")
+assert.equal(path.resolve(process.env.HOME), path.resolve(root, "home"))
+assert.ok(path.resolve(agentDir).startsWith(`${path.resolve(root)}/`))
+const isPi = host === "pi"
+const lifecycleOnly = mode === "--lifecycle-only"
+const cwd = path.join(root, "tool-turn")
+const config = path.join(cwd, `.${host}`, "hook")
+const debugLog = path.join(cwd, "hooks.ndjson")
+const models = path.join(agentDir, isPi ? "models.json" : "models.yml")
+const target = isPi ? "@types/会議　メモ.ts" : "@types/generated.ts"
+const edited = lifecycleOnly ? "sample.txt" : "@types/space test.ts"
+mkdirSync(config, { recursive: true })
+mkdirSync(path.join(cwd, "@types"))
+writeFileSync(path.join(cwd, edited), "initial\n")
+const astFiles = isPi ? [] : ["src/a.ts", "src/b.ts"]
+if (!isPi) {
+  mkdirSync(path.join(cwd, "src"))
+  for (const file of astFiles) writeFileSync(path.join(cwd, file), "beforeCall(42);\n")
+}
+
+const record = { bash: `printf '%s\\n' "$(cat)" >> events.ndjson` }
+const lifecycle = [
+  ...["session.created", "session.deleted", "tool.before.*", "tool.after.*"].map(event => ({ event, actions: [record] })),
+  // Force overlap with OMP print-mode shutdown. Deletion must follow idle.
+  { event: "session.idle", actions: [{ bash: "sleep 0.1" }, record] },
+  ...["main", "child"].map(scope => ({
+    event: "session.idle", scope,
+    actions: [{ bash: `printf '%s\\t%s\\t%s\\t%s\\n' ${scope} "$PI_SESSION_FILE" "$PI_PROVIDER" "$PI_MODEL" >> sessions.tsv` }],
+  })),
+  { event: "user.prompt.submit", actions: [{ bash: "echo same-turn-context" }] },
+]
+const hooks = lifecycleOnly ? lifecycle : [
+  ...lifecycle,
+  { event: "tool.before.*", action: "modify", actions: [{ bash: `if grep -q 'redirect.ts'; then echo '{"tool_args":{"path":"protected.ts"}}'; fi` }] },
+  { event: "tool.before.write", actions: [{ bash: "if grep -q 'protected.ts'; then echo protected-by-hook >&2; exit 2; fi" }] },
+  { event: "tool.before.write", action: "modify", actions: [{ bash: `if grep -q 'requested.ts'; then echo '{"tool_args":{"path":"${target}"}}'; fi` }] },
+  { event: "tool.before.bash", action: "stop", actions: [{ bash: "if grep -q 'touch blocked'; then echo blocked-by-hook >&2; exit 2; fi" }] },
+  { event: "tool.before.grep", actions: [{ confirm: { message: "Allow search?" } }] },
+  { event: "tool.after.read", actions: [{ tool: { name: "read", args: { path: "follow-up-marker", auth: "synthetic-credential" } } }] },
+  { event: "tool.after.write", async: true, actions: [{ bash: "touch async-ran" }] },
+  { event: "file.changed", scope: "main", conditions: ["matchesCodeFiles", { matchesAnyPath: ["@types/**", "src/**"] }, { matchesAllPaths: "**/*.ts" }], actions: [record] },
+  { event: "file.changed", scope: "child", actions: [{ bash: "touch wrong-scope" }] },
+]
+writeFileSync(path.join(config, "hooks.yaml"), JSON.stringify({ hooks }))
+
+// Let each tool finish before requesting the next one. Only the model is simulated.
+const edit = path => isPi
+  ? { path, edits: [{ oldText: "initial", newText: "edited" }] }
+  : { input: `@@:open ${path}\n@@:find\ninitial\n@@:rep\nedited` }
+const calls = lifecycleOnly ? [["read", { path: edited }]] : [
+  ["write", { path: "requested.ts", content: "written\n" }],
+  ["bash", { command: "touch blocked" }],
+  ["grep", { pattern: "written", path: target }],
+  ["read", { path: target }],
+  ["bash", { command: "touch @types/shell.ts" }],
+  ["edit", edit(isPi ? "@types/space　test.ts" : edited)],
+  ["edit", edit("@types/missing.ts")],
+  ["write", { path: "redirect.ts", content: "must be blocked" }],
+  ...isPi ? [] : [
+    ["ast_edit", { ops: [{ pat: "beforeCall($A)", out: "afterCall($A)" }], paths: ["src/*.ts"] }],
+    ["bash", { command: 'resolve "Apply the fixture rewrite."' }],
+  ],
+]
+const requests = []
+let testingTask = false
+function taskCall({ messages, tools }) {
+  // OMP can make extra model requests for task titles. Only answer the
+  // specific user messages on turns that have tools.
+  const last = messages.at(-1)
+  if (!tools || last.role !== "user") return
+  const content = JSON.stringify(last.content)
+  if (content.includes("Check hook behavior")) {
+    return ["task", { context: "Smoke test", tasks: [{ task: "Read the fixture", solutionSpace: target }] }]
+  }
+  if (content.includes("Read the fixture")) return ["read", { path: target }]
+}
+const server = createServer(async (req, res) => {
+  if (!req.url.endsWith("/chat/completions")) return res.writeHead(404).end()
+  let body = ""
+  req.setEncoding("utf8")
+  for await (const chunk of req) body += chunk
+  const call = testingTask ? taskCall(JSON.parse(body)) : calls[requests.length]
+  requests.push(body)
+  const id = `smoke-${requests.length}`
+  const delta = call ? {
+    role: "assistant",
+    tool_calls: [{ index: 0, id, type: "function", function: { name: call[0], arguments: JSON.stringify(call[1]) } }],
+  } : { role: "assistant", content: "Done." }
+  res.writeHead(200, { "content-type": "text/event-stream" })
+  for (const choice of [{ delta, finish_reason: null }, { delta: {}, finish_reason: call ? "tool_calls" : "stop" }]) {
+    const chunk = { id, model: "smoke-model", object: "chat.completion.chunk", created: 1, choices: [{ index: 0, ...choice }] }
+    res.write(`data: ${JSON.stringify(chunk)}\n\n`)
+  }
+  res.end("data: [DONE]\n\n")
+})
+server.listen(0, "127.0.0.1")
+await once(server, "listening")
+const smoke = {
+  baseUrl: `http://127.0.0.1:${server.address().port}/v1`, api: "openai-completions", apiKey: "smoke-key",
+  models: [{ id: "smoke-model", name: "Smoke Model", input: ["text"], reasoning: false, contextWindow: 128000, maxTokens: 4000 }],
+}
+async function runTurn(...sessionArgs) {
+  const args = isPi ? ["--provider", "smoke", "--model", "smoke-model"] : ["--no-title", "--no-lsp", "--model", "smoke/smoke-model"]
+  const run = promisify(execFile)(host, [
+    "--offline", "--session-dir", path.join(root, "tool-sessions"), ...sessionArgs, "--no-context-files",
+    "--tools", testingTask ? "read,task" : [...new Set(calls.map(([name]) => name))].join(","), ...args, "-p", "Check hook behavior",
+  ], {
+    cwd, timeout: 60000,
+    env: {
+      PATH: process.env.PATH, HOME: process.env.HOME, USERPROFILE: process.env.HOME, TMPDIR: process.env.TMPDIR,
+      ...(isPi ? {
+        PI_CODING_AGENT_DIR: agentDir, npm_config_prefix: process.env.npm_config_prefix, NPM_CONFIG_PREFIX: process.env.NPM_CONFIG_PREFIX,
+      } : { OMP_PROFILE: process.env.OMP_PROFILE, OMP_SKIP_SETUP: "1" }),
+      PI_YAML_HOOKS_TRUST_PROJECT: "1",
+      PI_YAML_HOOKS_DEBUG: "1", PI_YAML_HOOKS_LOG_FILE: debugLog,
+    },
+  })
+  // Both CLIs read piped input until EOF before starting a turn.
+  run.child.stdin.end()
+  await run
+}
+
+const sessions = () => readFileSync(path.join(cwd, "sessions.tsv"), "utf8").trim().split("\n").map(line => line.split("\t"))
+writeFileSync(models, JSON.stringify({ providers: { smoke } }), { flag: "wx" })
+let rows
+try {
+  await runTurn()
+  assert.ok(requests.length > calls.length, `Only ${requests.length} model requests`)
+  assert.ok(requests[0].includes("same-turn-context"), "prompt context missing")
+  rows = readFileSync(path.join(cwd, "events.ndjson"), "utf8").trim().split("\n").map(JSON.parse)
+  if (lifecycleOnly) {
+    assert.ok(requests[1].includes("initial"), "read did not return the fixture")
+    assert.deepEqual(rows.map(row => row.event), ["session.created", "tool.before.*", "tool.after.*", "session.idle", "session.deleted"])
+  } else {
+    assert.ok(requests[2].includes("blocked-by-hook"), "bash guard did not block")
+    assert.ok(requests[3].includes("Blocked by user via confirm action"), "headless confirmation did not deny")
+    assert.ok(requests[8].includes("protected-by-hook"), "guard missed a rewritten destination")
+    const last = requests.at(-1)
+    assert.ok(last.includes("follow-up-marker") && last.includes("synthetic-credential"), "tool follow-up missing or altered")
+    const log = readFileSync(debugLog, "utf8")
+    assert.ok(log.includes("follow-up-marker") && !log.includes("synthetic-credential"), "unsafe follow-up diagnostics")
+  }
+
+  // The model returns only text on subsequent turns. Reopen the fork in a
+  // fresh process so the child check cannot rely on cached parent state.
+  const parent = sessions()[0][1]
+  await runTurn("--fork", parent)
+  const fork = sessions()[1][1]
+  assert.notEqual(fork, parent)
+  await runTurn("--session", fork)
+  assert.deepEqual(sessions(), [
+    ["main", parent, "smoke", "smoke-model"],
+    ["child", fork, "smoke", "smoke-model"],
+    ["child", fork, "smoke", "smoke-model"],
+  ])
+
+  if (!isPi) {
+    // Without a session file only OMP's per-event agent identity distinguishes
+    // a task from its parent. The task also has no session_stop event.
+    testingTask = true
+    const events = ["session.created", "user.prompt.submit", "tool.before.read", "tool.after.read", "session.idle", "session.deleted"]
+    const scoped = ["main", "child"].flatMap(scope => events.map(event => ({
+      event, scope, actions: [{ bash: `echo ${event} >> ${scope}.log` }],
+    })))
+    writeFileSync(path.join(config, "hooks.yaml"), JSON.stringify({ hooks: scoped }))
+    await runTurn("--no-session")
+    const trace = scope => readFileSync(path.join(cwd, `${scope}.log`), "utf8").trim().split("\n")
+    assert.deepEqual(trace("child"), events)
+    assert.deepEqual(trace("main"), events.filter(event => !event.startsWith("tool.")))
+    console.log("omp task: parent and subagent scopes verified without session files")
+  }
+} finally {
+  server.closeAllConnections()
+  server.close()
+  unlinkSync(models)
+}
+
+if (lifecycleOnly) {
+  console.log(`${host} lifecycle: ${rows.map(row => row.event).join(" -> ")}; prompt, fork and resume verified`)
+  process.exit(0)
+}
+for (const name of ["requested.ts", "redirect.ts", "protected.ts", "blocked", "wrong-scope", "@types/missing.ts"]) assert.ok(!existsSync(path.join(cwd, name)), name)
+assert.ok(existsSync(path.join(cwd, "async-ran")), "async hook did not run")
+assert.ok(existsSync(path.join(cwd, "@types/shell.ts")), "allowed bash did not run")
+assert.equal(readFileSync(path.join(cwd, target), "utf8"), "written\n")
+assert.equal(readFileSync(path.join(cwd, edited), "utf8"), "edited\n")
+const events = name => rows.filter(row => row.event === name)
+const files = row => (row.files ?? []).map(file => path.isAbsolute(file) ? path.relative(row.cwd, file) : file)
+assert.equal(new Set(rows.map(row => row.session_id)).size, 1)
+assert.equal(rows[0].event, "session.created")
+assert.equal(rows.at(-1).event, "session.deleted")
+assert.deepEqual(events("tool.before.*").map(row => row.tool_name), calls.map(([name]) => name))
+assert.deepEqual(events("tool.after.*").map(row => row.tool_name), ["write", "read", "bash", "edit", "edit", ...isPi ? [] : ["ast_edit", "bash"]])
+const changed = [target, "@types/shell.ts", edited, ...astFiles]
+if (!isPi) {
+  for (const file of astFiles) assert.equal(readFileSync(path.join(cwd, file), "utf8"), "afterCall(42);\n")
+  const applied = events("file.changed").at(-1)
+  assert.equal(applied.tool_name, "bash")
+  assert.deepEqual(files(applied), astFiles)
+}
+assert.deepEqual(events("file.changed").flatMap(files), changed)
+assert.deepEqual(events("session.idle").map(files), [changed])
+console.log(`${host} tool turn: ${rows.map(row => row.event).join(" -> ")}; prompt, rewrite, block, follow-up, async, paths, fork and resume verified`)

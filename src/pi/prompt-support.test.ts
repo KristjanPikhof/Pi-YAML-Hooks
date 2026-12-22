@@ -41,6 +41,7 @@ function createPromptRuntimeRegistry(
 ): RuntimeRegistry {
   const runtime = { "user.prompt.submit": dispatch } as HooksRuntime
   return {
+    capabilities: { toolArgsRewrite: false, asideDelivery: false },
     getRuntimeFor: () => runtime,
     getHookLoadFor: (cwd) => loadDiscoveredHooksSnapshot({ projectDir: cwd }),
     rememberContext: () => {},
@@ -634,7 +635,7 @@ const cases: Case[] = [
       }),
   },
   {
-    name: "legacy SDK without systemPromptOptions still concatenates the prompt",
+    name: "Pi before 0.86 receives the rendered prompt with or without read-only options",
     run: async () =>
       await withSandbox({ trusted: true }, async (projectDir) => {
         const pi = createFakePi()
@@ -642,14 +643,17 @@ const cases: Case[] = [
           pi as never,
           createPromptRuntimeRegistry(async () => ({ additionalContext: ["extra context"] })),
         )
-        const result = (await invokeBeforeAgentStart(pi, projectDir)) as { systemPrompt?: unknown } | undefined
-        const systemPrompt = result?.systemPrompt
-        const ok =
-          typeof systemPrompt === "string" &&
-          systemPrompt.startsWith("base system prompt") &&
-          systemPrompt.includes("Hook-awareness for this session:") &&
-          systemPrompt.includes("extra context")
-        return ok ? { ok: true } : { ok: false, detail: JSON.stringify(result) }
+        for (const options of [undefined, {}]) {
+          const result = await invokeBeforeAgentStart(
+            pi, projectDir, true, "base system prompt", undefined, "hi", "session", options,
+          ) as { systemPrompt?: string } | undefined
+          const prompt = result?.systemPrompt ?? ""
+          if (!prompt.startsWith("base system prompt") || !prompt.includes("Hook-awareness for this session:") ||
+              !prompt.includes("extra context") || (options && "sections" in options)) {
+            return { ok: false, detail: JSON.stringify({ result, options }) }
+          }
+        }
+        return { ok: true }
       }),
   },
 ]

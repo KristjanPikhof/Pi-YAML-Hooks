@@ -1,3 +1,4 @@
+import assert from "node:assert/strict"
 import { enqueueAsyncHook, type AsyncQueueState } from "./runtime/async-queue.js"
 import { loadDiscoveredHooks, parseHooksFile } from "./load-hooks.js"
 import { createHooksRuntime } from "./runtime.js"
@@ -50,6 +51,173 @@ function createFakeHost(): HostAdapter {
 }
 
 const cases: Case[] = [
+  {
+    name: "overlapping prompts each await their own hooks and receive their own context",
+    run: async () => {
+      const event = "user.prompt.submit"
+      const config = (bash: string) => parseHooksFile("hooks.yaml", JSON.stringify({ hooks: [{ event, actions: [{ bash }] }] })).hooks
+      const hooks = config("old")
+      const seen: string[] = []
+      const runtime = createHooksRuntime(createFakeHost(), {
+        directory: "/repo", hooks,
+        executeBash: async request => {
+          seen.push(`start ${request.command}`)
+          await new Promise(resolve => setImmediate(resolve))
+          seen.push(`finish ${request.command}`)
+          return { ...successfulBash(request), stdout: `${request.command}:${request.context.prompt}` }
+        },
+      })
+      const submit = (prompt: string) => runtime[event]({ sessionID: "s", prompt })
+      const first = submit("one")
+      hooks.set(event, config("new").get(event)!)
+      assert.deepEqual(await Promise.all([first, submit("two")]), [
+        { additionalContext: ["old:one"] }, { additionalContext: ["new:two"] },
+      ])
+      assert.deepEqual(seen, ["start old", "finish old", "start new", "finish new"])
+      return { ok: true }
+    },
+  },
+  {
+    name: "overlapping writes await file.changed before wildcard and named after-hooks for each call",
+    run: async () => {
+      const events = ["file.changed", "tool.after.*", "tool.after.write"]
+      const seen: string[] = []
+      const runtime = createHooksRuntime(createFakeHost(), {
+        directory: "/repo",
+        hooks: parseHooksFile("hooks.yaml", JSON.stringify({ hooks: events.map(event => ({ event, actions: [{ bash: "record" }] })) })).hooks,
+        executeBash: async request => {
+          await new Promise(resolve => setImmediate(resolve))
+          seen.push(`${request.context.files?.[0]}:${request.context.event}`)
+          return successfulBash(request)
+        },
+      })
+      await Promise.all(["a", "b"].map(async path => {
+        await runtime["tool.execute.after"]({ tool: "write", sessionID: "s", callID: path, args: { path } })
+        assert.deepEqual(seen.filter(row => row.startsWith(`${path}:`)), events.map(event => `${path}:${event}`))
+      }))
+      return { ok: true }
+    },
+  },
+  {
+    name: "synchronous tool follow-ups can re-enter their event without deadlocking or repeating the prompt",
+    run: async () => {
+      let prompts = 0
+      const seen: string[] = []
+      const after = (path: string) => runtime["tool.execute.after"]({ tool: "read", callID: path, sessionID: "s", args: { path } })
+      const runtime = createHooksRuntime({ ...createFakeHost(), sendPrompt: async () => {
+        prompts++
+        if (prompts === 1) await after("nested")
+      } }, {
+        directory: "/repo",
+        hooks: parseHooksFile("hooks.yaml", `hooks:
+  - event: tool.after.read
+    actions: [{ tool: { name: read } }, { bash: record }]`).hooks,
+        executeBash: async request => {
+          seen.push(String(request.context.tool_args?.path))
+          return successfulBash(request)
+        },
+      })
+      await Promise.race([after("outer"), sleep(500)])
+      assert.equal(prompts, 1)
+      assert.deepEqual(seen, ["nested", "outer"])
+      return { ok: true }
+    },
+  },
+  {
+    name: "a detached follow-up keeps its recursion guard without suppressing a later independent action",
+    run: async () => {
+      let prompts = 0
+      let nested!: Promise<void>
+      const after = (path: string) => runtime["tool.execute.after"]({ tool: "read", callID: path, sessionID: "s", args: { path } })
+      const runtime = createHooksRuntime({ ...createFakeHost(), sendPrompt: () => {
+        if (++prompts === 1) nested = new Promise<void>(resolve => setImmediate(resolve)).then(() => after("nested"))
+      } }, {
+        directory: "/repo",
+        hooks: parseHooksFile("hooks.yaml", `hooks:
+  - event: tool.after.read
+    actions: [{ tool: { name: read } }]`).hooks,
+      })
+      await after("outer")
+      await nested
+      assert.equal(prompts, 1)
+      await after("independent")
+      assert.equal(prompts, 2)
+      return { ok: true }
+    },
+  },
+  {
+    name: "later actions and guards see cumulative rewrites; blocked calls never change host arguments",
+    run: async () => {
+      const seen: unknown[] = []
+      const runtime = createHooksRuntime(createFakeHost(), {
+        directory: "/repo",
+        hooks: parseHooksFile("hooks.yaml", `hooks:
+  - event: tool.before.*
+    action: modify
+    actions: [{ bash: redirect }, { bash: replace }]
+  - event: tool.before.write
+    action: modify
+    actions: [{ bash: protect }]
+  - event: tool.before.write
+    actions: [{ bash: guard }]`).hooks,
+        executeBash: async request => {
+          const args = request.context.tool_args
+          seen.push([args?.path, args?.content])
+          if (request.command === "guard" && args?.path === "protected") {
+            return { ...successfulBash(request), blocking: true, exitCode: 2, status: "blocked", stderr: "protected" }
+          }
+          const tool_args = request.command === "replace" ? { content: "updated" } : { path: request.command === "redirect" ? "next" : "protected" }
+          return { ...successfulBash(request), stdout: JSON.stringify({ tool_args }) }
+        },
+      })
+      const output = { args: { path: "original", content: "first" } }
+      await assert.rejects(runtime["tool.execute.before"]({ tool: "write", sessionID: "s", callID: "c" }, output), /protected/)
+      assert.deepEqual(seen, [["original", "first"], ["next", "first"], ["next", "updated"], ["protected", "updated"]])
+      assert.deepEqual(output, { args: { path: "original", content: "first" } })
+      return { ok: true }
+    },
+  },
+  {
+    name: "a result without arguments falls back to the effective input; human bash always checks the typed command",
+    run: async () => {
+      const seen: unknown[] = []
+      const runtime = createHooksRuntime(createFakeHost(), {
+        directory: "/repo",
+        hooks: parseHooksFile("hooks.yaml", `hooks:
+  - event: tool.before.*
+    action: modify
+    actions: [{ bash: rewrite }]
+  - event: tool.before.bash
+    actions: [{ bash: guard }]
+  - event: file.changed
+    actions: [{ bash: record }]`).hooks,
+        executeBash: async request => {
+          if (request.command === "rewrite") return { ...successfulBash(request), stdout: '{"tool_args":{"command":"touch new"}}' }
+          seen.push([request.context.tool_args?.command, request.context.files])
+          return successfulBash(request)
+        },
+      })
+      const input = { tool: "bash", sessionID: "s", callID: "c" }
+      await runtime["tool.execute.before"](input, { args: { command: "touch old" } })
+      await runtime["tool.execute.after"](input)
+      await runtime["user.bash.before"](input, { args: { command: "typed" } })
+      assert.deepEqual(seen, [["touch new", undefined], ["touch new", ["new"]], ["typed", undefined]])
+      return { ok: true }
+    },
+  },
+  {
+    name: "missing or throwing confirmation services deny pre-tool calls",
+    run: async () => {
+      const hooks = parseHooksFile("hooks.yaml", `hooks:
+  - event: tool.before.*
+    actions: [{ confirm: { message: "Approve?" } }]`).hooks
+      for (const confirm of [undefined, async () => { throw new Error("offline") }]) {
+        const runtime = createHooksRuntime({ ...createFakeHost(), confirm }, { directory: "/repo", hooks })
+        await assert.rejects(runtime["tool.execute.before"]({ tool: "write", sessionID: "s", callID: "c" }, {}), /confirm/i)
+      }
+      return { ok: true }
+    },
+  },
   {
     name: "file.changed and tool.after receive the same event metadata",
     run: async () => {

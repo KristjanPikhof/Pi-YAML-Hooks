@@ -57,6 +57,7 @@ class FakeOmpHarness {
   readonly messageRenderers = new Map<string, unknown>()
   readonly autocompleteProviders: AutocompleteProviderFactory[] = []
   sessionId = "session-1"
+  agent?: { kind: "main" | "sub"; depth: number }
   hasUI = true
   exposeAutocomplete = true
   confirmResult = true
@@ -111,6 +112,7 @@ class FakeOmpHarness {
     }
     return {
       cwd: this.projectDir,
+      agent: this.agent,
       hasUI: this.hasUI,
       ui: this.hasUI
         ? {
@@ -347,6 +349,38 @@ function createNoopAutocompleteProvider(): AutocompleteProvider {
 }
 
 const cases: Case[] = [
+  {
+    name: "the running OMP version controls argument rewriting and follow-up delivery even with a different SDK on disk",
+    run: async () => {
+      for (const [version, supportsRevision] of [["17.2.12", false], ["19.8.8", true]] as const) {
+        const result = await withSandbox(async ({ projectDir, defaultAgentDir }) => {
+          writeOmpProjectHooks(projectDir, `hooks:
+  - event: tool.before.write
+    action: modify
+    actions:
+      - bash: echo '{"tool_args":{"path":"target.ts"}}'
+  - event: tool.after.read
+    actions:
+      - tool: { name: read, args: { path: target.ts } }
+`)
+          writeTrust(defaultAgentDir, projectDir)
+          const harness = new FakeOmpHarness(projectDir, defaultAgentDir)
+          ompHooksExtension({ ...harness.createApi(), pi: { getAgentDir: () => defaultAgentDir, VERSION: version } })
+          await harness.sessionStart()
+          const revision = await harness.toolCall("write", "write-1", { path: "original.ts", content: "keep" })
+          await harness.toolResult("read", "read-1", { path: "target.ts" })
+          const expected = supportsRevision ? { input: { path: "target.ts", content: "keep" } } : undefined
+          const options = harness.userMessages[0]?.options
+          return JSON.stringify(revision) === JSON.stringify(expected) &&
+            JSON.stringify(options) === JSON.stringify({ deliverAs: supportsRevision ? "aside" : "followUp" })
+            ? { ok: true }
+            : { ok: false, detail: JSON.stringify({ version, revision, options }) }
+        })
+        if (!result.ok) return result
+      }
+      return { ok: true }
+    },
+  },
   {
     name: "OMP bash hooks keep old metadata through a session switch",
     run: async () =>
@@ -736,6 +770,113 @@ const cases: Case[] = [
           ? { ok: true }
           : { ok: false, detail: JSON.stringify({ notifications: harness.notifications, reasons }) }
       }),
+  },
+  {
+    name: "OMP subagent events use child scope without a session file, including terminal idle",
+    run: () => withSandbox(async ({ projectDir, defaultAgentDir }) => {
+      const events = ["session.created", "tool.before.write", "file.changed", "tool.after.write", "session.idle", "session.deleted"]
+      const hooks = events.flatMap(event => ["main", "child", "all"].map(scope => ({
+        event, scope, actions: [{ notify: `${scope}:${event}` }],
+      })))
+      writeOmpProjectHooks(projectDir, JSON.stringify({ hooks }))
+      writeTrust(defaultAgentDir, projectDir)
+      const harness = new FakeOmpHarness(projectDir, defaultAgentDir)
+      harness.agent = { kind: "sub", depth: 1 }
+      harness.register()
+      await harness.sessionStart()
+      await harness.agentStart()
+      await harness.toolCall("write", "sub-write", { path: "test.ts" })
+      await harness.toolResult("write", "sub-write", { path: "test.ts" })
+      await harness.emit("agent_end", { type: "agent_end", willContinue: true })
+      const earlyIdle = harness.notifications.some(message => message.endsWith("session.idle"))
+      await harness.agentEnd()
+      await harness.agentEnd()
+      await harness.sessionShutdown("quit")
+      const expected = events.flatMap(event => [`child:${event}`, `all:${event}`])
+      return !earlyIdle && harness.notifications.join() === expected.join()
+        ? { ok: true } : { ok: false, detail: JSON.stringify({ earlyIdle, notifications: harness.notifications }) }
+    }),
+  },
+  {
+    name: "OMP depth-zero subagent calls do not change the main session's cached scope",
+    run: () => withSandbox(async ({ projectDir, defaultAgentDir }) => {
+      writeOmpProjectHooks(projectDir, `hooks:
+  - { event: tool.before.read, scope: main, actions: [{ notify: main }] }
+  - { event: tool.before.read, scope: child, actions: [{ notify: child }] }
+`)
+      writeTrust(defaultAgentDir, projectDir)
+      const harness = new FakeOmpHarness(projectDir, defaultAgentDir)
+      harness.register()
+      for (const [index, kind] of (["main", "sub", "main"] as const).entries()) {
+        harness.agent = { kind, depth: 0 }
+        await harness.toolCall("read", `read-${index}`)
+      }
+      const actual = harness.notifications.join()
+      return actual === "main,child,main" ? { ok: true } : { ok: false, detail: actual }
+    }),
+  },
+  {
+    name: "OMP shutdown waits for an in-flight idle hook before session.deleted",
+    run: () => withSandbox(async ({ projectDir, defaultAgentDir }) => {
+      writeOmpProjectHooks(projectDir, `hooks:
+  - event: session.idle
+    actions: [{ bash: "sleep 0.1" }, { notify: idle }]
+  - event: session.deleted
+    actions: [{ notify: deleted }]
+`)
+      writeTrust(defaultAgentDir, projectDir)
+      const harness = new FakeOmpHarness(projectDir, defaultAgentDir)
+      harness.register()
+      await harness.agentStart()
+      await harness.sessionStop()
+      const ending = harness.agentEnd()
+      await harness.sessionShutdown("quit")
+      const atShutdown = harness.notifications.join(",")
+      await ending
+      return atShutdown === "idle,deleted" ? { ok: true } : { ok: false, detail: atShutdown }
+    }),
+  },
+  {
+    name: "OMP agent_end with willContinue is a pause even when the queue is empty",
+    run: () => withSandbox(async ({ projectDir, defaultAgentDir }) => {
+      writeOmpProjectHooks(projectDir, "hooks:\n  - { event: session.idle, actions: [{ notify: idle }] }\n")
+      writeTrust(defaultAgentDir, projectDir)
+      const harness = new FakeOmpHarness(projectDir, defaultAgentDir)
+      harness.register()
+      await harness.agentStart()
+      await harness.sessionStop()
+      await harness.emit("agent_end", { type: "agent_end", willContinue: true, awaitingAsyncWork: true })
+      const paused = harness.notifications.length
+      await harness.agentEnd()
+      return paused === 0 && harness.notifications.join(",") === "idle"
+        ? { ok: true } : { ok: false, detail: JSON.stringify({ paused, notifications: harness.notifications }) }
+    }),
+  },
+  {
+    name: "OMP before 18.21 reports busy at the final assistant stop, after session_stop",
+    run: () => withSandbox(async ({ projectDir, defaultAgentDir }) => {
+      writeOmpProjectHooks(projectDir, "hooks:\n  - { event: session.idle, actions: [{ notify: idle }] }\n")
+      writeTrust(defaultAgentDir, projectDir)
+      for (const [version, legacy] of [["17.0.1", true], ["18.2.6", true], ["18.20.3", true], ["18.21.0", false], ["19.8.8", false]] as const) {
+        const harness = new FakeOmpHarness(projectDir, defaultAgentDir)
+        ompHooksExtension({ ...harness.createApi(), pi: { getAgentDir: () => defaultAgentDir, VERSION: version } })
+        harness.idle = false
+        const end = (stopReason: string) => harness.emit("agent_end", { messages: [{ role: "assistant", stopReason }] })
+        await harness.agentStart()
+        await end("stop")
+        await harness.sessionStop()
+        await end("error")
+        harness.pendingMessages = true
+        await harness.sessionStop()
+        await end("stop")
+        if (harness.notifications.length) return { ok: false, detail: `${version}: premature idle` }
+        harness.pendingMessages = false
+        await harness.sessionStop()
+        await end("stop")
+        if (harness.notifications.length !== (legacy ? 1 : 0)) return { ok: false, detail: `${version}: wrong idle timing` }
+      }
+      return { ok: true }
+    }),
   },
   {
     name: "OMP agent_end evaluates idle after session_stop continuations and dispatches once",

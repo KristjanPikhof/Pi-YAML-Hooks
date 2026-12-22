@@ -3,10 +3,12 @@ import os from "node:os"
 import path from "node:path"
 
 import { getPiHooksLogFilePath, getPiHooksLogger, resetPiHooksLoggerForTests } from "../core/logger.js"
+import { __resetHookHostProfileForTests, configureHookHostProfile } from "../core/host-profile.js"
+import { parseHooksFile } from "../core/load-hooks.js"
 import { createHooksRuntime } from "../core/runtime.js"
 import type { BashExecutionRequest, BashHookResult } from "../core/bash-types.js"
 import type { HookAction, HookMap, HostAdapter, HostDeliveryResult } from "../core/types.js"
-import { reportDispatchFailure } from "./adapter.js"
+import { createHostAdapter, reportDispatchFailure } from "./adapter.js"
 
 interface Case {
   readonly name: string
@@ -88,7 +90,72 @@ function readLogLines(logFile: string): string[] {
   return readFileSync(logFile, "utf8").trim().split("\n").filter(Boolean)
 }
 
+function promptHost(sendUserMessage: (text: string, options: { deliverAs: string }) => void | Promise<void>) {
+  return createHostAdapter(
+    { sendUserMessage } as unknown as Parameters<typeof createHostAdapter>[0],
+    "/repo", () => ({ getSessionId: () => "s1" } as never), () => undefined,
+    { capabilities: { toolArgsRewrite: true, asideDelivery: true } },
+  )
+}
+
 const cases: Case[] = [
+  {
+    name: "debug logs redact tool input, follow-up arguments and rewrite output without changing delivery",
+    run: async () => withDebugLog(async (logFile) => {
+      let delivered = ""
+      const host = promptHost(prompt => { delivered = prompt })
+      const runtime = createHooksRuntime(host, {
+        directory: "/repo",
+        hooks: parseHooksFile("hooks.yaml", `hooks:
+  - event: tool.before.read
+    action: modify
+    actions: [{ bash: redirect }]
+  - event: tool.after.read
+    actions: [{ tool: { name: read, args: { auth: fixture-followup, path: safe.ts } } }]`).hooks,
+        executeBash: async request => ({
+          ...await createFakeHost().runBash(request),
+          stdout: JSON.stringify({ tool_args: { private_key: "fixture-rewrite" } }),
+        }),
+      })
+      const call = { tool: "read", sessionID: "s1", callID: "c1" }
+      const args = { path: "safe.ts", items: [{ Token: "fixture-input" }] }
+      await runtime["tool.execute.before"](call, { args })
+      await runtime["tool.execute.after"]({ ...call, args })
+      const mismatch = await host.sendPrompt("other", "fixture-mismatch")
+      const stale = await promptHost(text => { throw new Error(`stale session-bound API: ${text}`) })
+        .sendPrompt("s1", "fixture-stale")
+      const log = readLogLines(logFile).join("\n")
+      return { ok: delivered.includes("fixture-followup") && log.includes("safe.ts") && log.includes("[REDACTED]") &&
+        mismatch?.status === "degraded" && mismatch.reason === "current_session_only" &&
+        stale?.status === "degraded" && stale.reason === "stale_session_context" &&
+        !log.includes("fixture-") && !JSON.stringify([mismatch, stale]).includes("fixture-") }
+    }),
+  },
+  {
+    name: "OMP observes delayed follow-up failures without retrying, claiming success or waiting for the new turn",
+    run: async () => withDebugLog(async (logFile) => {
+      configureHookHostProfile({ kind: "omp", agentDir: path.dirname(logFile) })
+      try {
+        const attempts: string[] = []
+        let rejectSend!: (error: Error) => void
+        const send = new Promise<void>((_, reject) => { rejectSend = reject })
+        const host = promptHost((_text, { deliverAs }) => { attempts.push(deliverAs); return send })
+        const runtime = createHooksRuntime(host, {
+          directory: "/repo", hooks: buildHookMap([{ tool: { name: "read", args: { auth: "fixture-auth" } } }], "session.idle"),
+        })
+        const idle = runtime.event({ event: { type: "session.idle", properties: { sessionID: "s1" } } })
+        const finished = await Promise.race([idle.then(() => true), new Promise(resolve => setImmediate(() => resolve(false)))])
+        rejectSend(Object.assign(new Error("rejected fixture-auth"), { name: "PromptDroppedError" }))
+        await idle
+        await new Promise(resolve => setImmediate(resolve))
+        const log = readLogLines(logFile).join("\n")
+        return { ok: finished === true && attempts.join() === "aside" && log.includes("PromptDroppedError") &&
+          !/queued (a )?follow-up|fixture-auth/i.test(log) }
+      } finally {
+        __resetHookHostProfileForTests()
+      }
+    }),
+  },
   {
     name: "logs exact follow-up prompt for tool actions",
     run: async () => withDebugLog(async (logFile) => {

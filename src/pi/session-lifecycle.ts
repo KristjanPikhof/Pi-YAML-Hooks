@@ -1,12 +1,4 @@
-/**
- * PI session-lifecycle wiring: `session_start`, `session_shutdown`, and
- * `session_before_switch` handlers, plus the dedupe tombstone that absorbs
- * the duplicate session.deleted PI emits for the same logical /new, /resume,
- * /fork transition.
- *
- * Extracted from `adapter.ts` as part of the P0/P1 refactor; behaviour is
- * unchanged and the registration order matches the original adapter.
- */
+/** Map native session and turn signals to created, idle and deleted hooks. */
 
 import type {
   ExtensionAPI,
@@ -19,21 +11,21 @@ import type {
 import type { getPiHooksLogger } from "../core/logger.js";
 import type { BashSessionMetadata } from "../core/bash-types.js";
 import type { HookHostKind } from "../core/host-profile.js";
-import type { HooksRuntime } from "../core/runtime.js";
+import type { RuntimeRegistry } from "./runtime-registry.js";
 import {
   buildSessionCreatedEvent,
   buildSessionDeletedEvent,
+  buildSessionIdleEvent,
   extractReason,
 } from "./event-mappers.js";
 import { safeGetSessionId } from "./host-adapter.js";
-import { captureSessionMetadata } from "./session-metadata.js";
+import { getRootSessionId } from "./session-lineage.js";
+import { captureSessionMetadata, isOmpSubagent } from "./session-metadata.js";
 
-export interface SessionLifecycleDeps {
-  /** Returns the runtime for `cwd`, lazily constructing it on first use. */
-  getRuntimeFor(cwd: string): HooksRuntime;
-  /** Records the freshest ExtensionContext for this cwd. */
-  rememberContext(cwd: string, ctx: ExtensionContext): void;
-  /** Logger reference (already constructed by the caller). */
+// Reserve at least 500 ms of OMP's two-second shutdown window for deletion hooks.
+const IDLE_DRAIN_MS = 1_500;
+
+export interface SessionLifecycleDeps extends Pick<RuntimeRegistry, "getRuntimeFor" | "rememberContext" | "capabilities"> {
   logger: ReturnType<typeof getPiHooksLogger>;
   /** Shared dispatch-failure reporter for adapter handlers. */
   reportDispatchFailure(
@@ -48,46 +40,99 @@ export interface SessionLifecycleDeps {
   ): void;
 }
 
-/**
- * Install `session_start`, `session_shutdown`, and `session_before_switch`
- * handlers on the given `pi`. Returns nothing — registration is the side
- * effect.
- */
+function installIdleHandlers(pi: ExtensionAPI, deps: SessionLifecycleDeps, hostKind: HookHostKind) {
+  const { getRuntimeFor, rememberContext, capabilities, logger, reportDispatchFailure } = deps;
+  const pendingIdle = new Map<string, Promise<void>>();
+  let dispatched = false;
+  let stoppedSessionId: string | undefined;
+
+  pi.on("agent_start", () => {
+    dispatched = false;
+    stoppedSessionId = undefined;
+  });
+
+  async function dispatchIdle(ctx: ExtensionContext, expectedSessionId?: string, assistantStopped = false): Promise<void> {
+    if (dispatched) return;
+    const sessionId = safeGetSessionId(ctx.sessionManager);
+    if (!sessionId || (expectedSessionId && sessionId !== expectedSessionId)) return;
+    const legacyStop = capabilities.busyAtAgentEnd && assistantStopped;
+    if (!ctx.isIdle?.() && !legacyStop) return;
+    if (ctx.hasPendingMessages?.()) return;
+
+    const metadata = captureSessionMetadata(ctx, hostKind, pi);
+    rememberContext(ctx.cwd, ctx);
+    dispatched = true;
+    let pending: Promise<void> | undefined;
+    try {
+      const runtime = getRuntimeFor(ctx.cwd);
+      // OMP and older Pi can start another turn without awaiting agent_end.
+      // Consume the prior snapshot first, even if its handler reported a failure.
+      const previous = pendingIdle.get(sessionId);
+      const dispatch = () => runtime.event(buildSessionIdleEvent(sessionId, metadata));
+      pending = previous ? previous.then(dispatch, dispatch) : dispatch();
+      pendingIdle.set(sessionId, pending);
+      await pending;
+    } catch (error) {
+      reportDispatchFailure(logger, { cwd: ctx.cwd, event: "session.idle", sessionId }, error);
+    } finally {
+      if (pendingIdle.get(sessionId) === pending) pendingIdle.delete(sessionId);
+    }
+  }
+
+  // Neither event exists in all supported SDKs. Pi settles after retries;
+  // OMP signals a real stop before agent_end on top-level sessions.
+  const events = pi as unknown as {
+    on(event: "session_stop" | "agent_settled", handler: (event: unknown, ctx: ExtensionContext) => void | Promise<void>): void;
+  };
+  if (hostKind === "omp") {
+    events.on("session_stop", (_event, ctx) => {
+      stoppedSessionId = safeGetSessionId(ctx.sessionManager);
+    });
+  } else {
+    events.on("agent_settled", (_event, ctx) => dispatchIdle(ctx));
+  }
+
+  pi.on("agent_end", async (event, ctx) => {
+    // Keep the stop signal across pauses. Subagents skip session_stop.
+    if ("willContinue" in event && event.willContinue === true) return;
+    const candidate = stoppedSessionId;
+    stoppedSessionId = undefined;
+    if (hostKind === "omp" && !candidate && !isOmpSubagent(ctx)) return;
+
+    const last = event.messages?.at(-1);
+    await dispatchIdle(ctx, candidate, last?.role === "assistant" && last.stopReason === "stop");
+  });
+  return pendingIdle;
+}
+
 export function installSessionLifecycleHandlers(
   pi: ExtensionAPI,
   deps: SessionLifecycleDeps,
   hostKind: HookHostKind = "pi",
 ): void {
   const { getRuntimeFor, rememberContext, logger, reportDispatchFailure } = deps;
+  const pendingIdle = installIdleHandlers(pi, deps, hostKind);
 
-  // P1 #4 fix: PI emits both session_before_switch AND session_shutdown for
-  // the same logical /new, /resume, /fork transition. Track which session
-  // ids we have already fired session.deleted for so cleanup hooks do not
-  // double-run. Entries are cleared shortly after to keep the set bounded.
-  const deletedSessionIds = new Set<string>();
+  // Deduplicate repeated shutdown signals without suppressing a later visit
+  // to the same session, even if the user switches back immediately.
+  let lastDeletedSessionId: string | undefined;
   let lastLifecycleHandledOmpSessionId: string | undefined;
   let pendingOmpSwitch:
     | { readonly cwd: string; readonly sessionId: string; readonly reason?: string; readonly sessionMetadata: BashSessionMetadata }
     | undefined;
-  function markSessionDeleted(sessionId: string): boolean {
-    if (deletedSessionIds.has(sessionId)) return false;
-    deletedSessionIds.add(sessionId);
-    if (lastLifecycleHandledOmpSessionId === sessionId) lastLifecycleHandledOmpSessionId = undefined;
-    // Drop the marker after a few seconds — long enough to absorb the
-    // before_switch/shutdown pair, short enough not to leak forever.
-    setTimeout(() => deletedSessionIds.delete(sessionId), 5_000).unref?.();
-    return true;
-  }
 
   const dispatchSessionDeleted = async (
     cwd: string,
     sessionId: string,
     reason: string | undefined,
     sessionMetadata: BashSessionMetadata,
-    details?: Record<string, unknown>,
   ): Promise<void> => {
-    if (!markSessionDeleted(sessionId)) return;
+    if (lastDeletedSessionId === sessionId) return;
+    lastDeletedSessionId = sessionId;
+    if (lastLifecycleHandledOmpSessionId === sessionId) lastLifecycleHandledOmpSessionId = undefined;
     try {
+      const idle = pendingIdle.get(sessionId);
+      if (idle) await waitForIdle(idle);
       const runtime = getRuntimeFor(cwd);
       await runtime.event(buildSessionDeletedEvent(sessionId, reason, sessionMetadata));
     } catch (error) {
@@ -97,7 +142,7 @@ export function installSessionLifecycleHandlers(
           cwd,
           event: "session.deleted",
           sessionId,
-          ...(details ? { details } : reason ? { details: { reason } } : {}),
+          ...(reason ? { details: { reason } } : {}),
         },
         error,
       );
@@ -114,14 +159,6 @@ export function installSessionLifecycleHandlers(
       lastLifecycleHandledOmpSessionId = sessionId;
     }
 
-    // P1-3 fix: do NOT forward `header.parentSession` here. PI's
-    // `parentSession` field is a FILE PATH to the parent session's JSONL
-    // file, not a session ID. Forwarding it as `parentID` poisoned the
-    // runtime's session-state with a non-id value and mis-classified
-    // scope:main|child for forked sessions. Instead, omit it and let the
-    // runtime resolve lineage lazily via `host.getRootSessionId`, which is
-    // wired up to the session-lineage helper that walks parent files
-    // correctly.
     try {
       const runtime = getRuntimeFor(ctx.cwd);
       await runtime.event(buildSessionCreatedEvent(sessionId, sessionMetadata));
@@ -143,6 +180,7 @@ export function installSessionLifecycleHandlers(
   // before_switch/switch pair below.
   pi.on("session_start", async (event: SessionStartEvent, ctx: ExtensionContext): Promise<void> => {
     rememberContext(ctx.cwd, ctx);
+    lastDeletedSessionId = undefined;
     const reason = extractReason(event);
     if (hostKind === "pi") {
       if (reason !== "new" && reason !== "startup") return;
@@ -155,6 +193,19 @@ export function installSessionLifecycleHandlers(
   });
 
   if (hostKind === "omp") {
+    // OMP replaces its manager before session_switch. Capture the old
+    // metadata and ancestry now, but another extension can still cancel.
+    pi.on("session_before_switch", (event: SessionBeforeSwitchEvent, ctx: ExtensionContext) => {
+      rememberContext(ctx.cwd, ctx);
+      const sessionId = safeGetSessionId(ctx.sessionManager);
+      pendingOmpSwitch = undefined;
+      if (!sessionId) return;
+      getRootSessionId(sessionId, ctx.sessionManager, hostKind);
+      const sessionMetadata = captureSessionMetadata(ctx, hostKind, pi);
+      const reason = extractReason(event);
+      pendingOmpSwitch = { cwd: ctx.cwd, sessionId, sessionMetadata, ...(reason ? { reason } : {}) };
+    });
+
     // OMP-only compatibility event; importing OMP runtime types here would
     // break the Pi 0.74/0.79 SDK matrix this shared adapter must preserve.
     const ompSessionEventApi = pi as unknown as {
@@ -173,12 +224,9 @@ export function installSessionLifecycleHandlers(
           completedSwitch.sessionId,
           completedSwitch.reason,
           completedSwitch.sessionMetadata,
-          {
-            trigger: "session_before_switch",
-            ...(completedSwitch.reason ? { reason: completedSwitch.reason } : {}),
-          },
         );
       }
+      lastDeletedSessionId = undefined;
       const reason = extractReason(event);
       if (reason === "new") {
         await dispatchSessionCreated(ctx);
@@ -193,12 +241,8 @@ export function installSessionLifecycleHandlers(
     });
   }
 
-  // ---- session_shutdown ----
-  // P1-4 fix: forward the SDK's `reason` field on the envelope so hook
-  // authors can distinguish a graceful shutdown ("quit") from PI internally
-  // tearing down for /new, /resume, /fork, or /reload. session_shutdown
-  // also fires on terminal exit; the runtime re-entry after the process
-  // dies is harmless.
+  // Pi keeps the old manager alive through shutdown and only emits it
+  // when replacement proceeds. A cancelled switch needs no cleanup.
   pi.on("session_shutdown", async (event: SessionShutdownEvent, ctx: ExtensionContext): Promise<void> => {
     rememberContext(ctx.cwd, ctx);
     const sessionId = safeGetSessionId(ctx.sessionManager);
@@ -207,28 +251,15 @@ export function installSessionLifecycleHandlers(
     if (pendingOmpSwitch?.sessionId === sessionId) pendingOmpSwitch = undefined;
     await dispatchSessionDeleted(ctx.cwd, sessionId, extractReason(event), sessionMetadata);
   });
+}
 
-  // ---- session_before_switch ----
-  // Pi dispatches immediately and relies on the shutdown pair dedupe. OMP's
-  // aggregate can still be cancelled after this handler returns, so capture
-  // its old session and defer deletion until session_switch proves success.
-  pi.on("session_before_switch", async (event: SessionBeforeSwitchEvent, ctx: ExtensionContext): Promise<void> => {
-    rememberContext(ctx.cwd, ctx);
-    const sessionId = safeGetSessionId(ctx.sessionManager);
-    if (!sessionId) return;
-    const sessionMetadata = captureSessionMetadata(ctx, hostKind, pi);
-    const reason = extractReason(event);
-    if (hostKind === "omp") {
-      pendingOmpSwitch = { cwd: ctx.cwd, sessionId, sessionMetadata, ...(reason ? { reason } : {}) };
-      return;
-    }
-
-    await dispatchSessionDeleted(
-      ctx.cwd,
-      sessionId,
-      reason,
-      sessionMetadata,
-      { trigger: "session_before_switch", ...(reason ? { reason } : {}) },
-    );
-  });
+async function waitForIdle(idle: Promise<void>): Promise<void> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const deadline = new Promise<void>((resolve) => { timer = setTimeout(resolve, IDLE_DRAIN_MS); });
+  try {
+    // The agent_end handler reports failures. Cleanup still has to run.
+    await Promise.race([idle.catch(() => {}), deadline]);
+  } finally {
+    clearTimeout(timer);
+  }
 }

@@ -8,6 +8,19 @@ interface Case {
 
 const cases: Case[] = [
   {
+    name: "scoped cleanup and late results leave a closed session inactive until it resumes",
+    run: async () => {
+      const store = new SessionStateStore()
+      store.deleteSession("fork")
+      const child = await store.evaluateScope("fork", "child", async id => id === "fork" ? "parent" : null)
+      if (!child || !store.isDeleted("fork")) return { ok: false, detail: "scope revived the fork" }
+      store.addFileChanges("fork", [{ operation: "modify", path: "late.ts" }])
+      if (!store.isDeleted("fork")) return { ok: false, detail: "late result revived the fork" }
+      store.rememberSession("fork")
+      return { ok: !store.isDeleted("fork") && store.getFileChanges("fork").length === 0 }
+    },
+  },
+  {
     name: "P1-5: pendingToolCalls cap evicts oldest entries past 1000",
     run: () => {
       const store = new SessionStateStore()
@@ -136,6 +149,24 @@ const cases: Case[] = [
       }
       if (o.keep !== "v") return { ok: false, detail: "non-sensitive lost" }
       return { ok: true }
+    },
+  },
+  {
+    name: "deep tool arguments keep ordinary values and redact secrets without mutating the host input",
+    run: () => {
+      const leaf = { token: "fixture-value", path: "keep.ts" }
+      let nested: unknown = leaf
+      for (let i = 0; i < 10; i++) nested = [nested]
+      const out = JSON.stringify(sanitizeToolArgsForSerialization({ nested }))
+      return { ok: out.includes("keep.ts") && out.includes("[REDACTED]") && !out.includes("fixture-value") && leaf.token === "fixture-value" }
+    },
+  },
+  {
+    name: "cyclic tool arguments produce a marker instead of breaking dispatch",
+    run: () => {
+      const args: Record<string, unknown> = {}
+      args.self = args
+      return { ok: sanitizeToolArgsForSerialization(args)?._pi_hooks_tool_args_unserialisable === true }
     },
   },
   {

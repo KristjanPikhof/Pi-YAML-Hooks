@@ -546,7 +546,8 @@ function logBashOutcome(result: BashHookResult, request: BashExecutionRequest): 
     details.push(`stderr=${JSON.stringify(sanitizeLogValue(result.stderr.trim()))}`)
   }
 
-  if (result.stdout.trim()) {
+  // Pre-tool stdout can contain a partial argument rewrite, even on failure.
+  if (!isBlockingToolBeforeEvent(request.context.event) && result.stdout.trim()) {
     details.push(`stdout=${JSON.stringify(sanitizeLogValue(result.stdout.trim()))}`)
   }
 

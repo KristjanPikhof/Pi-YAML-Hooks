@@ -27,7 +27,8 @@ TMUX_SOCKET="$SMOKE_ROOT/tmux.sock"
 SERVER_PID=""
 CLEANED=0
 TMUX_ACTIVE=0
-OMP_EXPECTED_VERSION="${OMP_EXPECTED_VERSION:-19.6.0}"
+CURRENT_OMP_VERSION="19.8.9"
+OMP_EXPECTED_VERSION="${OMP_EXPECTED_VERSION:-$CURRENT_OMP_VERSION}"
 
 fail() {
   printf 'FAIL: %s\n' "$*" >&2
@@ -216,6 +217,13 @@ bun --eval '
 [[ -f "$PLUGIN_DIR/package.json" ]] || fail "installed plugin package.json is missing"
 [[ ! -e "$HOME_DIR/.pi" && ! -e "$PROJECT_DIR/.pi" ]] || fail "legacy .pi state leaked into the isolated smoke"
 
+if [[ "$OMP_EXPECTED_VERSION" == "$CURRENT_OMP_VERSION" || "$OMP_EXPECTED_VERSION" == "19.8.8" ]]; then
+  node "$ROOT_DIR/scripts/smoke/tool-turn.mjs" omp "$SMOKE_ROOT" "$AGENT_DIR"
+fi
+
+# RPC needs a selected model even for local commands on a new profile.
+export OPENAI_API_KEY=smoke-key OPENAI_BASE_URL="http://127.0.0.1:$SERVER_PORT/v1"
+
 cat > "$SMOKE_ROOT/rpc-driver.mjs" <<'RPC'
 import { appendFileSync, copyFileSync, readFileSync, writeFileSync } from "node:fs";
 import { spawn } from "node:child_process";
@@ -286,7 +294,7 @@ function startRpc(enableUserBash, confirmations = []) {
     resolveClosed();
     for (const waiter of waiters.splice(0)) {
       clearTimeout(waiter.timer);
-      waiter.reject(new Error(`OMP RPC exited before ${waiter.label}; code=${code}; signal=${signal}`));
+      waiter.reject(new Error(`OMP RPC exited before ${waiter.label}; code=${code}; signal=${signal}\n${readFileSync(stderrFile, "utf8").slice(-1500)}`));
     }
   });
 

@@ -22,7 +22,7 @@ import type {
   RuntimeActionContext,
 } from "../runtime.js"
 import { withActionRecursionGuard } from "./recursion-guard.js"
-import { sanitizeToolArgsForSerialization, type SessionStateStore } from "../session-state.js"
+import { redactSensitiveField, sanitizeToolArgsForSerialization, type SessionStateStore } from "../session-state.js"
 import { DEFAULT_BASH_TIMEOUT, type BashExecutionRequest, type BashHookResult } from "../bash-types.js"
 import type {
   HookAction,
@@ -149,64 +149,45 @@ const handleTool: ActionHandler = async ({
     return { blocked: false }
   }
 
+  const fields = { cwd: projectDir, event, sessionId: sessionID, hookId, hookSource: sourceFilePath, action: actionType }
   try {
-    const targetSessionID = await resolveActionSessionID(state, host, sessionID, runIn)
+    // An async cleanup can run after the same session has been reopened.
+    const targetSessionID = event === "session.deleted" ? undefined : await resolveActionSessionID(state, host, sessionID, runIn)
     if (!targetSessionID) {
-      logger.warn("action_result", "Tool action skipped because target session is unavailable.", {
-        cwd: projectDir,
-        event,
-        sessionId: sessionID,
-        hookId,
-        hookSource: sourceFilePath,
-        action: actionType,
-      })
+      logger.warn("action_result", "Tool action skipped because target session is unavailable.", fields)
       return { blocked: false }
     }
 
-    const prompt = `Use the ${action.tool.name} tool with these arguments: ${JSON.stringify(action.tool.args ?? {})}`
+    const prefix = `Use the ${action.tool.name} tool with these arguments: `
+    const args = action.tool.args ?? {}
+    const prompt = prefix + JSON.stringify(args)
     const actionKey = `${event}:${targetSessionID}:tool:${sourceFilePath}:${JSON.stringify(action.tool)}`
-    let delivery: HostDeliveryResult = { status: "accepted" }
-    await withActionRecursionGuard(actionRecursionGuards, actionKey, async () => {
-      delivery = normalizeHostDeliveryResult(await host.sendPrompt(targetSessionID, prompt))
+    const delivery = await withActionRecursionGuard(actionRecursionGuards, actionKey, async () => {
+      const result = await host.sendPrompt(targetSessionID, prompt)
+      if (result && result.status === "pending") return result
+      return normalizeHostDeliveryResult(result)
     })
-    const deliveryDetails = {
+    if (!delivery) return { blocked: false }
+    const toolFields = { ...fields, toolName: action.tool.name }
+    if (delivery.status === "pending") {
+      logger.debug("action_result", "Follow-up prompt delivery is pending.", toolFields)
+      return { blocked: false }
+    }
+    const details = {
       targetSessionID,
-      prompt,
-      args: action.tool.args ?? {},
+      prompt: logger.enabled ? prefix + JSON.stringify(args, redactSensitiveField) : undefined,
+      args,
       ...(delivery.reason ? { reason: delivery.reason } : {}),
-      ...(delivery.details ? delivery.details : {}),
+      ...delivery.details,
     }
     if (delivery.status === "degraded") {
-      logger.warn("action_result", "Tool action degraded before the follow-up prompt was accepted.", {
-        cwd: projectDir,
-        event,
-        sessionId: sessionID,
-        hookId,
-        hookSource: sourceFilePath,
-        action: actionType,
-        toolName: action.tool.name,
-        details: deliveryDetails,
-      })
+      logger.warn("action_result", "Tool action degraded before the follow-up prompt was accepted.", { ...toolFields, details })
     } else {
-      logger.info("action_result", "Tool action queued a follow-up prompt.", {
-        cwd: projectDir,
-        event,
-        sessionId: sessionID,
-        hookId,
-        hookSource: sourceFilePath,
-        action: actionType,
-        toolName: action.tool.name,
-        details: deliveryDetails,
-      })
+      logger.info("action_result", "Tool action queued a follow-up prompt.", { ...toolFields, details })
     }
   } catch (error) {
     logger.error("action_result", "Tool action failed.", {
-      cwd: projectDir,
-      event,
-      sessionId: sessionID,
-      hookId,
-      hookSource: sourceFilePath,
-      action: actionType,
+      ...fields,
       details: { error: error instanceof Error ? error.message : String(error) },
     })
     logHookFailure(event, sourceFilePath, error)
@@ -327,12 +308,10 @@ const handleConfirm: ActionHandler = async ({
         action: actionType,
         details: { title: action.confirm.title, message: action.confirm.message, approved, timeout: remainingBudget },
       })
-      if (!approved) {
-        return { blocked: true, blockReason: "Blocked by user via confirm action" }
-      }
+      if (approved === true) return { blocked: false }
+      return { blocked: true, blockReason: "Blocked by user via confirm action" }
     } else {
-      console.warn(`[pi-yaml-hooks] confirm action skipped (host.confirm not implemented): ${action.confirm.message}`)
-      logger.warn("action_result", "Confirmation action skipped because host.confirm is unavailable.", {
+      logger.warn("action_result", "Confirmation denied because host.confirm is unavailable.", {
         cwd: projectDir,
         event,
         sessionId: sessionID,
@@ -354,7 +333,7 @@ const handleConfirm: ActionHandler = async ({
     })
     logHookFailure(event, sourceFilePath, error)
   }
-  return { blocked: false }
+  return { blocked: true, blockReason: "Blocked because confirmation is unavailable" }
 }
 
 const handleSetStatus: ActionHandler = async ({
@@ -470,7 +449,8 @@ const handleBash: ActionHandler = async ({
       files: context.files,
       changes: context.changes,
       tool_name: context.toolName,
-      tool_args: sanitizeToolArgsForSerialization(context.toolArgs),
+      tool_args: sanitizeToolArgsForSerialization(context.revision?.enabled && context.revision.args
+        ? { ...context.toolArgs, ...context.revision.args } : context.toolArgs),
     },
   })
 
@@ -488,7 +468,8 @@ const handleBash: ActionHandler = async ({
       exitCode: result.exitCode,
       blocking: result.blocking,
       durationMs: result.durationMs,
-      stdout: redactSensitiveContent(result.stdout),
+      // Rewrites can contain raw credentials. The dispatch log records the revised keys.
+      stdout: behavior === "modify" ? undefined : redactSensitiveContent(result.stdout),
       stderr: redactSensitiveContent(result.stderr),
     },
   })
@@ -541,7 +522,9 @@ const handleBash: ActionHandler = async ({
       })
       return { blocked: false }
     }
-    return parsed.toolArgs ? { blocked: false, toolArgs: parsed.toolArgs } : { blocked: false }
+    if (context.revision && parsed.toolArgs && Object.keys(parsed.toolArgs).length > 0) {
+      context.revision.args = { ...context.revision.args, ...parsed.toolArgs }
+    }
   }
 
   return { blocked: false }

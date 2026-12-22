@@ -1,25 +1,20 @@
 /**
- * Session lineage helper for the PI adapter.
- *
- * PI exposes a `ReadonlySessionManager` with `getHeader()` that returns the
- * header for the current session. The header carries `parentSession` which is
- * the path to the parent session's file (not a session id). Because the core
- * `HostAdapter` only asks for the root session id reachable from a starting
- * id, we walk best-effort: when the current request matches the session
- * manager's current session we return its ultimate parent-less ancestor's id
- * (falling back to the current id when the lineage chain cannot be resolved).
- *
- * This is intentionally conservative. PI's read-only API does not expose a
- * way to look up arbitrary session headers by id, so for any sessionId that
- * isn't the currently-active one we return the input id unchanged. That keeps
- * the `runIn: "main"` semantics sane: the current session resolves to its
- * root, everything else resolves to itself.
+ * Pi links to a parent session file. OMP can link to a file or store the
+ * parent's UUID directly. Resolve as far as the current header and cache
+ * allow, without scanning session directories or opening IDs as filenames.
  */
 
 import type { ExtensionContext, SessionHeader } from "@earendil-works/pi-coding-agent";
 import { closeSync, constants as fsConstants, fstatSync, openSync, readSync } from "node:fs";
 
+import type { HookHostKind } from "../core/host-profile.js";
 import { getPiHooksLogger } from "../core/logger.js";
+
+const OMP_SESSION_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+type LineageHeader = Pick<SessionHeader, "id" | "parentSession"> & {
+  readonly continuationOf?: string;
+  readonly forkTrigger?: string;
+};
 
 // P2 #19: bound the lineage walk + per-file read so a pathological session
 // chain or oversized session header line cannot block the event loop.
@@ -61,12 +56,12 @@ type ReadonlySessionManager = ExtensionContext["sessionManager"];
 /**
  * Return the root session id reachable from `currentSessionId`.
  *
- * Walks `sessionManager.getHeader().parentSession` when it points to a file
- * path we can read; otherwise returns the starting id. Best-effort by design.
+ * An unresolved parent UUID is enough to identify a child for scope filters.
  */
 export function getRootSessionId(
   currentSessionId: string,
   sessionManager: ReadonlySessionManager | undefined,
+  hostKind: HookHostKind = "pi",
 ): string {
   if (!currentSessionId) return currentSessionId;
   if (!sessionManager) return currentSessionId;
@@ -108,23 +103,32 @@ export function getRootSessionId(
   // each parent file (capped at MAX_HEADER_BYTES) to pick up the
   // id/parentSession for the next hop.
   const visited = new Set<string>([header.id]);
-  let cursor: SessionHeader | null = header;
+  let cursor: LineageHeader = header;
   let depth = 0;
-  while (cursor?.parentSession) {
+  while (cursor.parentSession) {
     if (++depth > MAX_LINEAGE_DEPTH) break;
-    const parent = readSessionHeaderFromFile(cursor.parentSession);
+    const ref = cursor.parentSession;
+    if (hostKind === "omp" && OMP_SESSION_ID.test(ref)) {
+      // OMP can move a live conversation to a new file. A continuation
+      // keeps the original forkTrigger, if it had one.
+      if (cursor.continuationOf === ref && !cursor.forkTrigger) break;
+      const id = sessionRootCache.get(ref) ?? ref;
+      if (!visited.has(id)) cursor = { id };
+      break;
+    }
+    const parent = readSessionHeaderFromFile(ref, hostKind);
     if (!parent) break;
     if (visited.has(parent.id)) break;
     visited.add(parent.id);
     cursor = parent;
   }
 
-  const rootId = cursor?.id ?? currentSessionId;
+  const rootId = cursor.id;
   rememberSessionRoot(currentSessionId, rootId);
   return rootId;
 }
 
-function readSessionHeaderFromFile(filePath: string): SessionHeader | null {
+function readSessionHeaderFromFile(filePath: string, hostKind: HookHostKind): LineageHeader | null {
   // Read at most MAX_HEADER_BYTES from the start of the file. This is
   // enough to recover the JSON header line on any sane session file and
   // bounded if a file is unexpectedly huge.
@@ -144,17 +148,16 @@ function readSessionHeaderFromFile(filePath: string): SessionHeader | null {
     const buffer = Buffer.allocUnsafe(MAX_HEADER_BYTES);
     const read = readSync(fd, buffer, 0, MAX_HEADER_BYTES, 0);
     const text = buffer.toString("utf8", 0, read);
-    const newlineIndex = text.indexOf("\n");
-    const firstLine = newlineIndex === -1 ? text : text.slice(0, newlineIndex);
-    if (!firstLine.trim()) return null;
-    const parsed = JSON.parse(firstLine) as { type?: string; id?: string; parentSession?: string; timestamp?: string; cwd?: string };
+    const [first, second] = text.split("\n", 2);
+    let parsed = JSON.parse(first);
+    // OMP reserves the first line for an editable title in newer files.
+    if (hostKind === "omp" && parsed?.type === "title" && second) parsed = JSON.parse(second);
     if (parsed?.type !== "session" || typeof parsed.id !== "string") return null;
     return {
-      type: "session",
       id: parsed.id,
-      timestamp: typeof parsed.timestamp === "string" ? parsed.timestamp : "",
-      cwd: typeof parsed.cwd === "string" ? parsed.cwd : "",
       ...(typeof parsed.parentSession === "string" ? { parentSession: parsed.parentSession } : {}),
+      ...(typeof parsed.continuationOf === "string" ? { continuationOf: parsed.continuationOf } : {}),
+      ...(typeof parsed.forkTrigger === "string" ? { forkTrigger: parsed.forkTrigger } : {}),
     };
   } catch {
     return null;

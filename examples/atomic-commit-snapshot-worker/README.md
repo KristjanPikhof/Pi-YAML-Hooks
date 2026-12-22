@@ -1,64 +1,52 @@
 # Snapshot autocommit worker
 
-This repository-only example captures `file.changed` payloads, stores snapshots in a worktree-local SQLite queue, and publishes Git commits after a short quiet period.
+This example **creates local commits on the current branch**. Try it in a disposable repository with no secrets and no other automatic commit tools running. The worker uses `git commit-tree` and `git update-ref`, so ordinary `git commit` checks such as `pre-commit` won't protect you. It does not push.
 
-It is not part of the npm package and is not a built-in `pi-yaml-hooks` feature. Clone the repository and point your hook file at these scripts.
+The scripts live in the source repository only. [snapshot-hook.py](./snapshot-hook.py) reads a [file change](../../docs/hooks-reference.md#file-changes) and queues a snapshot in SQLite. [snapshot-worker.py](./snapshot-worker.py) commits queued changes after a quiet period. Keep both scripts beside [snapshot_shared.py](./snapshot_shared.py).
 
 ## Requirements
 
-- macOS or Linux
-- Python 3
-- Git 2
-- a repository with an existing branch and first commit
+- macOS or Linux with Python 3, SQLite support and Git 2
+- A named branch with an initial commit and a configured Git author name and email
 
-The worker uses POSIX signals and `fcntl` locks. It does not support Windows, detached HEAD, unborn branches, or multiple worktrees editing the same branch.
+Use a single worktree per branch. Detached HEAD and branches without commits are unsupported. Start the agent in the repository root because the capture script resolves relative paths from there.
 
 ## Configure
 
-Copy [`hooks.yaml`](./hooks.yaml) into a trusted project hook file. Replace `<snapshot-example-dir>` with the absolute path to this directory:
+1. Copy the two entries from [hooks.yaml](./hooks.yaml) into the `hooks:` list in `.pi/hook/hooks.yaml` or `.omp/hook/hooks.yaml` in the disposable repository.
+2. Replace both occurrences of `<snapshot-example-dir>` with the absolute path to this directory. Keep the quotes around the script paths.
+3. Review the scripts and run `/hooks-validate`. If you want to enable automatic commits, [trust the project](../../docs/setup.md#trust-project-hooks) and check `/hooks-status`.
 
-```yaml
-hooks:
-  - id: snapshot-autocommit
-    event: file.changed
-    async: true
-    actions:
-      - bash: 'python3 <snapshot-example-dir>/snapshot-hook.py'
+Capture runs in the background. The script reads the file as it exists when the job runs, so it can include other edits to the same file. It can also commit ignored files. Keep sensitive data out of the test repository.
 
-  - id: snapshot-flush-on-exit
-    event: session.deleted
-    actions:
-      - bash: 'python3 <snapshot-example-dir>/snapshot-worker.py --flush --repo "$PI_PROJECT_DIR"'
-```
+## Verify a commit
 
-The flush is best-effort because `session.deleted` may represent a shutdown or a session switch.
-
-## Verify and operate
-
-After an agent edits a file, wait about one second and inspect Git history and queue status:
+Ask the agent to edit a tracked scratch file once. After a few seconds, run these commands from the disposable repository, replacing the example path:
 
 ```bash
-git log --oneline -5
-python3 snapshot-worker.py --status --repo /path/to/repo
+worker=/absolute/path/to/atomic-commit-snapshot-worker/snapshot-worker.py
+python3 "$worker" --status --repo .
+git log -1 --stat
+git status --short
 ```
 
-Other commands:
+Check that `published` increased, `pending` returned to zero and the latest commit contains only the intended change. Inspect `failed` and `blocked_conflict` even if the queue is empty.
+
+## Operate the queue
 
 ```bash
-# Drain the current branch queue. Exit 0 means empty; exit 2 means work remains.
-python3 snapshot-worker.py --flush --repo /path/to/repo
+# Try to drain the current branch's queue now.
+python3 "$worker" --flush --repo .
 
-# Run the worker in the foreground.
-python3 snapshot-worker.py --repo /path/to/repo
+# Run a worker in the foreground when no other worker holds the lock.
+python3 "$worker" --repo .
 ```
 
-## Safety model
+`--flush` exits `0` when no events remain pending on this branch, `2` when work remains or another worker holds the lock, and `1` on errors such as detached HEAD. The [session cleanup hook](../../docs/hooks-reference.md#idle-and-shutdown) also tries to flush. A switch, shutdown deadline or busy worker can interrupt it. Check `--status` before changing branches.
 
-Each worktree has its own database, locks, logs, and worker under its Git directory. A shared branch registry tracks branch ownership and generation across worktrees.
+Each worktree keeps its database, locks and logs under `ai-snapshotd/` in its Git directory. A shared registry tracks which worktree owns a branch and whether the branch history changed.
 
-The worker publishes only events whose branch generation and base ancestry still match. A reset, rebase, force move, branch recreation, or unsupported topology settles affected work as `blocked_conflict` instead of replaying it onto uncertain history. It records incomplete source payloads as best-effort; structured `changes[]` entries provide the strongest capture input.
-
-The main event states are `pending`, `publishing`, `published`, `blocked_conflict`, and `failed`. Startup reconciles interrupted publishing work before processing more events.
+The worker checks the branch and base commit before replaying a snapshot. A reset, rebase or recreated branch can leave events in `blocked_conflict`. Review those manually. On startup the worker checks any interrupted `publishing` events before it processes more work.
 
 ## Configuration
 
@@ -85,17 +73,17 @@ The main event states are `pending`, `publishing`, `published`, `blocked_conflic
 | `OPENAI_BASE_URL` | `https://api.openai.com/v1` | HTTPS endpoint for AI messages |
 | `OPENAI_API_TIMEOUT` | `15` | Request timeout in seconds |
 
-AI generation is off unless both `SNAPSHOTD_AI_ENABLE=1` and `OPENAI_API_KEY` are set. Sensitive globs are redacted before network requests. If AI or a custom message command fails, the worker falls back to deterministic messages.
+AI generation requires both `SNAPSHOTD_AI_ENABLE=1` and `OPENAI_API_KEY`. Enabling it sends change information to the configured endpoint. Sensitive globs redact matching diffs for network requests only. They do not exclude files from commits. The worker can generate a local message if the external service or custom command fails.
 
 ## Debug
 
-Set `SNAPSHOTD_DEBUG=1`, then inspect:
+Start the host with `SNAPSHOTD_DEBUG=1` before the worker starts. From the test repository, inspect:
 
 ```bash
 git_dir=$(git rev-parse --absolute-git-dir)
 tail -n 200 "$git_dir/ai-snapshotd/logs/hook.log"
 tail -n 200 "$git_dir/ai-snapshotd/logs/worker.log"
-python3 snapshot-worker.py --status --repo .
+python3 "$worker" --status --repo .
 ```
 
-Treat `blocked_conflict` as a manual-review state. The worker does not retry those events automatically.
+To stop capturing changes, remove both hooks and check `/hooks-status`. The worker can still process snapshots already in the queue. Check its status and Git history again before reusing the repository.

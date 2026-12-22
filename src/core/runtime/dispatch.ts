@@ -1,14 +1,4 @@
-/**
- * Dispatch layer extracted from runtime.ts.
- *
- * Owns the hook bucket lookup, alias-deduped tool dispatch (P1-14),
- * single-flight + queueing per `(event, sessionID)` (P1-13, P2 #23), and
- * the `executeHook` -> `executeAction` invocation chain. Behaviour is
- * preserved verbatim from the pre-split implementation. The runtime
- * passes its mutable state (dispatchStates, asyncQueues,
- * actionRecursionGuards, the bound glob matcher) and a host adapter into
- * the entry points.
- */
+/** Dispatch matching hooks in order, serializing each event per session. */
 
 import type { AsyncLocalStorage } from "node:async_hooks"
 
@@ -17,6 +7,7 @@ import { getPiHooksLogger } from "../logger.js"
 import {
   executeAction,
   logHookFailure,
+  resolveParentSessionID,
 } from "./actions.js"
 import {
   enqueueAsyncHook,
@@ -29,7 +20,6 @@ import {
   evaluatePathConditions,
   type GlobMatcher,
 } from "./path-filter.js"
-import { resolveParentSessionID } from "./actions.js"
 import type {
   HookExecutionResult,
   HookMatchDecision,
@@ -47,135 +37,25 @@ import type {
 
 type ExecuteBashHook = (request: BashExecutionRequest) => Promise<BashHookResult>
 
-export interface DispatchState {
-  active: boolean
-  pending: DispatchRequest[]
-}
-
-export interface DispatchRequest {
-  readonly context: RuntimeActionContext
-  readonly options: { canBlock?: boolean }
-  readonly resolve?: (result: HookExecutionResult) => void
-  readonly reject?: (error: unknown) => void
-  // P1-13 fix: capture the AsyncLocalStorage store at park time so the
-  // queued execution re-enters the *enqueueing* dispatch's recursion-guard
-  // frame on drain. Without this, drained requests run under whatever the
-  // initial-dispatch's frame happens to be (often a fresh, empty Set), and
-  // the per-action dedup keys leak across unrelated dispatch chains.
-  readonly recursionGuardStore?: Set<string>
-}
+type DispatchQueue = Map<string, Promise<HookExecutionResult>>
 
 export async function dispatchToolHooks(
   hooks: HookMap,
-  state: SessionStateStore,
-  host: HostAdapter,
-  projectDir: string,
-  runBashHook: ExecuteBashHook,
-  dispatchStates: Map<string, DispatchState>,
-  actionRecursionGuards: AsyncLocalStorage<Set<string>>,
-  asyncQueues: Map<string, AsyncQueueState>,
-  warnedAsyncStopSources: Set<string>,
   phase: "before" | "after",
   toolName: string,
-  sessionID: string,
-  context: RuntimeActionContext,
-  globMatcher: GlobMatcher = defaultGlobMatcher,
+  dispatch: (hooks: HookMap, event: HookEvent) => Promise<HookExecutionResult>,
 ): Promise<HookExecutionResult> {
-  const toolArgs: Record<string, unknown> = {}
-  const wildcardResult = await dispatchHooks(
-    hooks,
-    state,
-    host,
-    projectDir,
-    runBashHook,
-    `tool.${phase}.*`,
-    sessionID,
-    context,
-    { canBlock: phase === "before" },
-    dispatchStates,
-    actionRecursionGuards,
-    asyncQueues,
-    warnedAsyncStopSources,
-    globMatcher,
-  )
-  if (wildcardResult.blocked) {
-    return wildcardResult
-  }
-  if (wildcardResult.toolArgs) {
-    Object.assign(toolArgs, wildcardResult.toolArgs)
-  }
+  const wildcard = await dispatch(hooks, `tool.${phase}.*`)
+  if (wildcard.blocked) return wildcard
 
-  // P1-14 fix: when a tool has multiple alias names (e.g. apply_patch resolves
-  // to ["patch", "apply_patch"]), dispatching against each alias key fires
-  // every hook bucket independently. A hook registered under `tool.after.patch`
-  // and another under `tool.after.apply_patch` would both run for a single
-  // apply_patch call even though they describe the same logical event.
-  // Dedupe HookConfig instances across alias buckets by reference identity
-  // and dispatch the union once under the canonical alias name (the last
-  // entry in `resolvedNames`, which is the normalized form returned by
-  // `normalizeMutationToolName`). Single-alias tools keep the original
-  // single-pass behaviour.
-  const mutationNames = getMutationToolHookNames(toolName);
-  const resolvedNames = mutationNames.length > 0 ? mutationNames : [toolName];
-  let dispatchMap = hooks
-  let dispatchNames = resolvedNames
-  if (resolvedNames.length > 1) {
-    const canonicalName = resolvedNames[resolvedNames.length - 1]
-    const canonicalEvent = `tool.${phase}.${canonicalName}` as HookEvent
-    dispatchMap = new Map([[canonicalEvent, collectUniqueHooksAcrossAliases(hooks, phase, resolvedNames)]])
-    dispatchNames = [canonicalName]
-  }
+  const aliases = getMutationToolHookNames(toolName)
+  const event: HookEvent = `tool.${phase}.${aliases.at(-1) ?? toolName}`
+  if (aliases.length < 2) return dispatch(hooks, event)
 
-  for (const resolvedToolName of dispatchNames) {
-    const result = await dispatchHooks(
-      dispatchMap,
-      state,
-      host,
-      projectDir,
-      runBashHook,
-      `tool.${phase}.${resolvedToolName}`,
-      sessionID,
-      context,
-      { canBlock: phase === "before" },
-      dispatchStates,
-      actionRecursionGuards,
-      asyncQueues,
-      warnedAsyncStopSources,
-      globMatcher,
-    )
-
-    if (result.blocked) {
-      return result
-    }
-    if (result.toolArgs) {
-      Object.assign(toolArgs, result.toolArgs)
-    }
-  }
-
-  return {
-    blocked: false,
-    ...(Object.keys(toolArgs).length > 0 ? { toolArgs } : {}),
-  }
-}
-
-function collectUniqueHooksAcrossAliases(
-  hooks: HookMap,
-  phase: "before" | "after",
-  aliasNames: readonly string[],
-): HookConfig[] {
-  const seen = new Set<HookConfig>()
-  const out: HookConfig[] = []
-  for (const aliasName of aliasNames) {
-    const eventKey = `tool.${phase}.${aliasName}` as HookEvent
-    const bucket = hooks.get(eventKey)
-    if (!bucket) continue
-    for (const hook of bucket) {
-      if (seen.has(hook)) continue
-      seen.add(hook)
-      out.push(hook)
-    }
-  }
-  return out
+  // Both patch aliases share one queue. Preserve alias order and run a hook
+  // registered under both names only once, by object identity.
+  const combined = new Set(aliases.flatMap(name => hooks.get(`tool.${phase}.${name}`) ?? []))
+  return dispatch(new Map([[event, [...combined]]]), event)
 }
 
 export async function dispatchHooks(
@@ -188,14 +68,14 @@ export async function dispatchHooks(
   sessionID: string,
   context: RuntimeActionContext = {},
   options: { canBlock?: boolean } = {},
-  dispatchStates: Map<string, DispatchState>,
+  dispatchStates: DispatchQueue,
   actionRecursionGuards: AsyncLocalStorage<Set<string>>,
   asyncQueues: Map<string, AsyncQueueState>,
   warnedAsyncStopSources: Set<string>,
   globMatcher: GlobMatcher = defaultGlobMatcher,
 ): Promise<HookExecutionResult> {
-  const eventHooks = hooks.get(event)
-  if (!eventHooks || eventHooks.length === 0) {
+  const eventHooks = hooks.get(event) ?? []
+  if (eventHooks.length === 0) {
     getPiHooksLogger().debug("dispatch_skip", "No hooks registered for event.", {
       cwd: projectDir,
       event,
@@ -212,68 +92,26 @@ export async function dispatchHooks(
     details: { hookCount: eventHooks.length, files: context.files, changes: summarizeChanges(context.changes ?? []) },
   })
 
-  const hooksForEvent = eventHooks
-
   const dispatchKey = `${event}:${sessionID}`
-  const dispatchState = dispatchStates.get(dispatchKey)
-  if (dispatchState?.active) {
-    // P1-13 fix: snapshot the ALS recursion-guard store *now* so the queued
-    // dispatch re-enters the same frame on drain. `getStore()` returns the
-    // current Set if we are inside a withActionRecursionGuard run, or
-    // `undefined` if no guard is active — both cases are safe to capture.
-    const recursionGuardStore = actionRecursionGuards.getStore()
-    if (!options.canBlock) {
-      dispatchState.pending.push({ context, options, ...(recursionGuardStore ? { recursionGuardStore } : {}) })
-      return { blocked: false }
-    }
+  const previous = dispatchStates.get(dispatchKey)
+  // A host can synchronously deliver a tool: follow-up while its caller is
+  // awaiting sendPrompt. The active action guard prevents recursive delivery.
+  if (previous && actionRecursionGuards.getStore()?.size) return run()
 
-    return await new Promise<HookExecutionResult>((resolve, reject) => {
-      dispatchState.pending.push({
-        context,
-        options,
-        resolve,
-        reject,
-        ...(recursionGuardStore ? { recursionGuardStore } : {}),
-      })
-    })
-  }
-
-  const currentState = dispatchState ?? { active: false, pending: [] }
-  currentState.active = true
-  dispatchStates.set(dispatchKey, currentState)
-
-  let currentResult: HookExecutionResult = { blocked: false }
-  let currentError: unknown
-
+  // Register each continuation in its caller's async context. A failure goes
+  // only to that caller; the next request still runs with its own hook list.
+  const current = previous ? previous.then(run, run) : run()
+  dispatchStates.set(dispatchKey, current)
   try {
-    currentResult = await executeDispatchRequest({ context, options })
-  } catch (error) {
-    currentError = error
+    return await current
+  } finally {
+    if (dispatchStates.get(dispatchKey) === current) dispatchStates.delete(dispatchKey)
   }
 
-  if (currentState.pending.length > 0) {
-    // P2 #23 fix: previously the canBlock branch deferred drain via
-    // setTimeout(..., 0) and returned synchronously. That created a window
-    // where a fresh dispatch with the same key could race with the deferred
-    // drain's `dispatchStates.delete(dispatchKey)`. Always await inline so
-    // dispatch state lifetime is well-defined.
-    await drainPendingRequests()
-  } else {
-    currentState.active = false
-    currentState.pending = []
-    dispatchStates.delete(dispatchKey)
-  }
-
-  if (currentError !== undefined) {
-    throw currentError
-  }
-
-  return currentResult
-
-  async function executeDispatchRequest(request: DispatchRequest): Promise<HookExecutionResult> {
+  async function run(): Promise<HookExecutionResult> {
     const additionalContext: string[] = []
-    const toolArgs: Record<string, unknown> = {}
-    for (const hook of hooksForEvent) {
+    const actionContext = prepareRuntimeActionContext(projectDir, context)
+    for (const hook of eventHooks) {
       const result = await executeHook(
         hook,
         state,
@@ -281,17 +119,14 @@ export async function dispatchHooks(
         projectDir,
         runBashHook,
         sessionID,
-        prepareRuntimeActionContext(projectDir, request.context),
-        request.options,
+        actionContext,
+        options,
         actionRecursionGuards,
         asyncQueues,
         warnedAsyncStopSources,
         globMatcher,
       )
       additionalContext.push(...(result.additionalContext ?? []))
-      if (result.toolArgs) {
-        Object.assign(toolArgs, result.toolArgs)
-      }
       if (result.blocked) {
         return { ...result, ...(additionalContext.length > 0 ? { additionalContext } : {}) }
       }
@@ -300,33 +135,6 @@ export async function dispatchHooks(
     return {
       blocked: false,
       ...(additionalContext.length > 0 ? { additionalContext } : {}),
-      ...(Object.keys(toolArgs).length > 0 ? { toolArgs } : {}),
-    }
-  }
-
-  async function drainPendingRequests(): Promise<void> {
-    try {
-      while (currentState.pending.length > 0) {
-        const request = currentState.pending.shift()!
-
-        try {
-          // P1-13 fix: re-enter the recursion-guard frame that was active
-          // when this request was parked. Without this, queued dispatches
-          // resume under an empty Set (or whatever the *current* frame
-          // happens to be) and the recursion guard either misses real
-          // re-entries or falsely dedupes unrelated ones.
-          const result = request.recursionGuardStore
-            ? await actionRecursionGuards.run(request.recursionGuardStore, () => executeDispatchRequest(request))
-            : await executeDispatchRequest(request)
-          request.resolve?.(result)
-        } catch (error) {
-          request.reject?.(error)
-        }
-      }
-    } finally {
-      currentState.active = false
-      currentState.pending = []
-      dispatchStates.delete(dispatchKey)
     }
   }
 }
@@ -484,7 +292,6 @@ async function executeHook(
   }
 
   const additionalContext: string[] = []
-  const toolArgs: Record<string, unknown> = {}
   for (const action of hook.actions) {
     const result = await executeAction(
       action,
@@ -502,9 +309,6 @@ async function executeHook(
       actionRecursionGuards,
     )
     additionalContext.push(...(result.additionalContext ?? []))
-    if (result.toolArgs) {
-      Object.assign(toolArgs, result.toolArgs)
-    }
     if (result.blocked && options.canBlock) {
       logger.warn("hook_block", "Hook action blocked event execution.", {
         cwd: projectDir,
@@ -518,7 +322,6 @@ async function executeHook(
         ...result,
         ...(hook.action === "stop" ? { stopSession: true } : {}),
         ...(additionalContext.length > 0 ? { additionalContext } : {}),
-        ...(Object.keys(toolArgs).length > 0 ? { toolArgs } : {}),
       }
     }
   }
@@ -526,7 +329,6 @@ async function executeHook(
   return {
     blocked: false,
     ...(additionalContext.length > 0 ? { additionalContext } : {}),
-    ...(Object.keys(toolArgs).length > 0 ? { toolArgs } : {}),
   }
 }
 
@@ -542,7 +344,12 @@ async function shouldRunHook(
   const pathMatchContext = context.pathMatchContext ?? buildPathMatchContext(projectDir, context)
   const changedPaths = pathMatchContext.changedPaths
 
-  if (!(await state.evaluateScope(sessionID, hook.scope, (currentSessionID) => resolveParentSessionID(host, currentSessionID)))) {
+  // An advisor can send events on the main session's runner. Its identity
+  // applies to this event only and must never enter the session lineage cache.
+  const matchesScope = context.sessionMetadata?.isSubagent
+    ? hook.scope !== "main"
+    : await state.evaluateScope(sessionID, hook.scope, (currentSessionID) => resolveParentSessionID(host, currentSessionID))
+  if (!matchesScope) {
     return {
       matched: false,
       reason: "scope_mismatch",

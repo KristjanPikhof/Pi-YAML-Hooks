@@ -1,22 +1,4 @@
-/**
- * PI adapter for pi-yaml-hooks — top-level orchestrator.
- *
- * Loads hooks.yaml via `core/load-hooks.ts`, constructs the core runtime via
- * `createHooksRuntime`, and forwards every relevant PI event into the
- * runtime's `tool.execute.before` / `tool.execute.after` / `event` dispatch
- * surface.
- *
- * file.changed is synthesized from `tool_result` events for the PI built-in
- * `write` and `edit` tools so that YAML-defined `file.changed` hooks fire on
- * file mutations.
- *
- * Windows guardrail: the bash executor depends on a POSIX bash on PATH. On
- * win32 we emit one warning and register nothing.
- *
- * Extracted from `adapter.ts` as part of the P0/P1 refactor; the public
- * `registerAdapter` symbol (and `registerPhase1Adapter` alias) are re-exported
- * through `./adapter.ts` so existing callers keep working.
- */
+/** Connect the shared hooks runtime to Pi and OMP. */
 
 import type {
   ExtensionAPI,
@@ -31,7 +13,6 @@ import type { BashSessionMetadata } from "../core/bash-types.js";
 import { getPiHooksLogger } from "../core/logger.js";
 import type { HookHostKind } from "../core/host-profile.js";
 import {
-  buildSessionIdleEvent,
   mapToolCallToBeforeInput,
   mapToolCallToBeforeOutput,
   mapToolResultToAfterInput,
@@ -50,30 +31,12 @@ import { getRootSessionId } from "./session-lineage.js";
 import { captureSessionMetadata } from "./session-metadata.js";
 import { registerUserBashInterception } from "./user-bash.js";
 
-/**
- * Register the PI adapter on the given extension API.
- *
- * Installs:
- * - `tool_call`    → runtime `tool.execute.before` (+ block-tool response)
- * - `tool_result`  → Phase 1 snapshot-hook + runtime `tool.execute.after`
- * - `agent_end` / `agent_settled` (PI), `session_stop`-armed `agent_end` (OMP)
- *                  → runtime `session.idle` (when idle + no pending messages)
- * - `session_start`→ runtime `session.created` (on new/startup)
- * - `session_shutdown` / `session_before_switch`
- *                  → Phase 1 worker flush + runtime `session.deleted`
- *                    (lossy compat shim: PI emits these on /new, /resume,
- *                    /fork too — we cannot distinguish them by source event,
- *                    but PI tags each with a `reason` field which we
- *                    forward verbatim on the envelope so hook authors can
- *                    tell graceful shutdowns from session-replacement)
- */
 export function registerAdapter(
   pi: ExtensionAPI,
   hostKind: HookHostKind = "pi",
   runtimeRegistry?: RuntimeRegistry,
 ): void {
   const logger = getPiHooksLogger();
-  const capabilities = detectHostCapabilities(hostKind);
 
   if (process.platform === "win32") {
     // eslint-disable-next-line no-console
@@ -106,7 +69,7 @@ export function registerAdapter(
     details: { platform: process.platform, nodeVersion: process.version },
   });
 
-  const { getRuntimeFor, rememberContext } = runtimeRegistry ?? createRuntimeRegistry(pi);
+  const { getRuntimeFor, rememberContext, capabilities } = runtimeRegistry ?? createRuntimeRegistry(pi, detectHostCapabilities(hostKind));
 
   const callIdsToSessionIds: ToolCallSessionMap = new Map();
 
@@ -130,7 +93,7 @@ export function registerAdapter(
     // arrive after a session switch, when the replacement manager can no
     // longer reveal the source session's parent chain; the lineage cache
     // preserves scope:main|child routing for that late result.
-    getRootSessionId(sessionId, ctx.sessionManager);
+    getRootSessionId(sessionId, ctx.sessionManager, hostKind);
 
     const runtime = getRuntimeFor(ctx.cwd);
     rememberToolCallSession(callIdsToSessionIds, event.toolCallId, sessionId, sessionMetadata);
@@ -179,7 +142,7 @@ export function registerAdapter(
     if (sessionId) {
       try {
         const runtime = getRuntimeFor(ctx.cwd);
-        const input = mapToolResultToAfterInput(event, sessionId, sessionMetadata);
+        const input = mapToolResultToAfterInput(event, sessionId, sessionMetadata, hostKind);
         await runtime["tool.execute.after"](input);
       } catch (error) {
         reportDispatchFailure(logger, {
@@ -196,82 +159,10 @@ export function registerAdapter(
     }
   });
 
-  // ---- host-specific idle lifecycle ----
-  // Pi <=0.79 is idle at agent_end. Pi >=0.80 emits agent_settled only after
-  // retries, compaction, and queued continuations are exhausted. OMP 17 can
-  // emit agent_end on retry and continuation paths before the session has
-  // genuinely stopped, so only its session_stop event is an idle candidate.
-  let sessionIdleDispatched = false;
-  let sessionIdleGeneration = 0;
-
-  pi.on("agent_start", () => {
-    sessionIdleDispatched = false;
-    sessionIdleGeneration += 1;
-  });
-
-  const dispatchSessionIdle = async (
-    ctx: ExtensionContext,
-    expectedSessionId?: string,
-    expectedGeneration?: number,
-  ): Promise<void> => {
-    if (expectedGeneration !== undefined && expectedGeneration !== sessionIdleGeneration) return;
-    if (sessionIdleDispatched) return;
-
-    const sessionId = safeGetSessionId(ctx.sessionManager);
-    if (!sessionId || (expectedSessionId !== undefined && sessionId !== expectedSessionId)) return;
-    const sessionMetadata = captureSessionMetadata(ctx, hostKind, pi);
-    if (!ctx.isIdle || !ctx.isIdle()) return;
-    if (ctx.hasPendingMessages && ctx.hasPendingMessages()) return;
-
-    rememberContext(ctx.cwd, ctx);
-    sessionIdleDispatched = true;
-    try {
-      const runtime = getRuntimeFor(ctx.cwd);
-      await runtime.event(buildSessionIdleEvent(sessionId, sessionMetadata));
-    } catch (error) {
-      reportDispatchFailure(logger, { cwd: ctx.cwd, event: "session.idle", sessionId }, error);
-    }
-  };
-
-  if (hostKind === "omp") {
-    let idleCandidate: { sessionId: string; generation: number } | undefined;
-    const sessionStopEventApi = pi as unknown as {
-      on(event: "session_stop", handler: (_event: unknown, ctx: ExtensionContext) => void): void;
-    };
-    sessionStopEventApi.on("session_stop", (_event, ctx): void => {
-      const sessionId = safeGetSessionId(ctx.sessionManager);
-      idleCandidate = sessionId
-        ? { sessionId, generation: sessionIdleGeneration }
-        : undefined;
-    });
-
-    pi.on("agent_end", async (_event, ctx: ExtensionContext): Promise<void> => {
-      const candidate = idleCandidate;
-      idleCandidate = undefined;
-      if (!candidate) return;
-
-      // OMP emits this agent_end only after every session_stop handler has
-      // settled and its continuation result has been queued. Retry and other
-      // nonterminal agent_end events have no armed candidate and are ignored.
-      await dispatchSessionIdle(ctx, candidate.sessionId, candidate.generation);
-    });
-  } else {
-    pi.on("agent_end", async (_event, ctx: ExtensionContext): Promise<void> => {
-      await dispatchSessionIdle(ctx);
-    });
-
-    const settledEventApi = pi as unknown as {
-      on(event: "agent_settled", handler: (_event: unknown, ctx: ExtensionContext) => Promise<void>): void;
-    };
-    settledEventApi.on("agent_settled", async (_event, ctx): Promise<void> => {
-      await dispatchSessionIdle(ctx);
-    });
-  }
-
-  // ---- session creation/deletion lifecycle ----
   installSessionLifecycleHandlers(pi, {
     getRuntimeFor,
     rememberContext,
+    capabilities,
     logger,
     reportDispatchFailure,
   }, hostKind);

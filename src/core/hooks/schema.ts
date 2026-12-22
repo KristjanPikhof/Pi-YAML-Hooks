@@ -581,14 +581,14 @@ function parseAction(
 
   if ("setStatus" in action) {
     const setStatus = parseSetStatusAction(action.setStatus)
-    return setStatus
+    return setStatus !== undefined
       ? { action: { setStatus }, errors: [] }
       : {
           errors: [
             createError(
               filePath,
               "invalid_action",
-              `${path}.setStatus must be a non-empty string or { text } with non-empty text.`,
+              `${path}.setStatus requires a message or { text }. Use "" to clear the status.`,
               `${path}.setStatus`,
             ),
           ],
@@ -634,15 +634,9 @@ function parseConfirmAction(value: unknown): HookConfirmActionConfig | undefined
 }
 
 function parseSetStatusAction(value: unknown): string | HookSetStatusActionConfig | undefined {
-  if (isNonEmptyString(value)) {
-    return value
-  }
-
-  if (!isRecord(value) || !isNonEmptyString(value.text)) {
-    return undefined
-  }
-
-  return { text: value.text }
+  const text = isRecord(value) ? value.text : value
+  if (text !== "" && !isNonEmptyString(text)) return undefined
+  return typeof value === "string" ? text : { text }
 }
 
 function isHookNotifyLevel(value: unknown): value is HookNotifyLevel {

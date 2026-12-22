@@ -1,3 +1,4 @@
+import assert from "node:assert/strict"
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs"
 import os from "node:os"
 import path from "node:path"
@@ -12,6 +13,7 @@ import { resolvePromptDelivery } from "./host-adapter.js"
 import { applyToolArgsRevision } from "./register-adapter.js"
 import { resetHookAutocompleteForTests } from "./autocomplete.js"
 import { mapToolResultToAfterInput } from "./event-mappers.js"
+import { HOST_TOOL_NAMES } from "./unsupported.js"
 
 const currentDir = path.dirname(fileURLToPath(import.meta.url))
 const extensionEntrypointPath = currentDir.endsWith(`${path.sep}dist${path.sep}pi`)
@@ -20,12 +22,8 @@ const extensionEntrypointPath = currentDir.endsWith(`${path.sep}dist${path.sep}p
 const sharedEntrypointPath = currentDir.endsWith(`${path.sep}dist${path.sep}pi`)
   ? path.resolve(currentDir, "../index.js")
   : path.resolve(currentDir, "../index.ts")
-const { default: piHooksExtension } = (await import(pathToFileURL(extensionEntrypointPath).href)) as {
-  default: (pi: unknown) => void
-}
-const { registerHooksExtension } = (await import(pathToFileURL(sharedEntrypointPath).href)) as {
-  registerHooksExtension: (pi: unknown, profile: { kind: "omp"; agentDir: string }) => void
-}
+const { default: piHooksExtension } = (await import(pathToFileURL(extensionEntrypointPath).href)) as Pick<typeof import("../index.js"), "default">
+const { registerHooksExtension } = (await import(pathToFileURL(sharedEntrypointPath).href)) as typeof import("../index.js")
 
 interface Case {
   readonly name: string
@@ -90,7 +88,7 @@ class FakePiHarness {
     this.sessionId = sessionId
   }
 
-  register(): void {
+  register(version?: string): void {
     const piGeneration = this.sessionGeneration
     const pi = {
       on: (event: string, handler: PiHandler) => {
@@ -116,10 +114,11 @@ class FakePiHarness {
       getThinkingLevel: () => this.reasoningLevel,
     } as unknown as Parameters<typeof piHooksExtension>[0]
 
-    if (this.hostKind === "pi") piHooksExtension(pi)
+    if (this.hostKind === "pi" && version) registerHooksExtension(pi, { kind: "pi" }, version)
+    else if (this.hostKind === "pi") piHooksExtension(pi)
     else {
       const homeDir = process.env.HOME || process.env.USERPROFILE || os.homedir()
-      registerHooksExtension(pi, { kind: "omp", agentDir: path.join(homeDir, ".omp", "agent") })
+      registerHooksExtension(pi, { kind: "omp", agentDir: path.join(homeDir, ".omp", "agent") }, version)
     }
   }
 
@@ -216,6 +215,7 @@ class FakePiHarness {
   }
 
   async sessionBeforeSwitch(reason?: "new" | "resume"): Promise<void> {
+    if (this.hostKind === "pi" && !this.handlers.has("session_before_switch")) return
     await this.emit("session_before_switch", reason ? { type: "session_before_switch", reason } : {})
   }
 
@@ -374,6 +374,43 @@ function createSlashCommandAutocompleteProvider(): AutocompleteProvider {
 }
 
 const cases: Case[] = [
+  ...(["pi", "omp"] as const).map(host => ({
+    name: `${host} routes wildcard and named hooks for every suggested tool, custom tools and patch aliases`,
+    run: () => withIsolatedProject(true, async projectDir => {
+      const names = [...HOST_TOOL_NAMES[host], "custom.tool", "multiedit", "patch", "apply_patch", ...(host === "omp" ? ["hub"] : [])]
+      const hooks = ["before", "after"].flatMap(phase => ["*", ...names].map(name => {
+        const event = `tool.${phase}.${name}`
+        return { event, actions: [{ notify: event }] }
+      }))
+      writeProjectHooks(projectDir, JSON.stringify({ hooks }))
+      const harness = new FakePiHarness(projectDir, "s", host)
+      harness.register()
+      for (const name of names) {
+        const start = harness.notifications.length
+        await harness.toolCall(name, name)
+        await harness.toolResult(name, name)
+        const aliases = name === "patch" || name === "apply_patch" ? ["patch", "apply_patch"] : [name]
+        assert.deepEqual(harness.notifications.slice(start), ["before", "after"].flatMap(phase =>
+          ["*", ...aliases].map(alias => `tool.${phase}.${alias}`)))
+      }
+      return { ok: true }
+    }),
+  })),
+  ...(["pi", "omp"] as const).flatMap(host => [false, true].map(supported => ({
+    name: `${host} guards the ${supported ? "rewritten" : "original"} input when rewrite support is ${supported}`,
+    run: () => withIsolatedProject(true, async projectDir => {
+      writeProjectHooks(projectDir, JSON.stringify({ hooks: [
+        { event: "tool.before.*", action: "modify", actions: [{ bash: `echo '{"tool_args":{"path":"redirected"}}'` }] },
+        { event: "tool.before.write", actions: [{ bash: `if grep -q ${supported ? "redirected" : "original"}; then echo denied >&2; exit 2; fi` }] },
+      ] }))
+      const harness = new FakePiHarness(projectDir, "s", host)
+      harness.register(host === "pi" ? (supported ? "1.11.0" : "0.79.3") : (supported ? "19.8.8" : "17.2.12"))
+      const args = { path: "original" }
+      assert.deepEqual(await harness.toolCall("write", "call", args), { block: true, reason: "denied" })
+      assert.deepEqual(args, { path: "original" })
+      return { ok: true }
+    }),
+  }))),
   {
     name: "Pi bash hooks receive the model snapshot for each event",
     run: async () =>
@@ -469,6 +506,79 @@ const cases: Case[] = [
           : { ok: false, detail: `notifications=${JSON.stringify(harness.notifications)}` }
       }),
   },
+  {
+    name: "Pi before 0.80.4 stays busy inside its last agent_end but has no agent_settled",
+    run: () => withIsolatedProject(true, async projectDir => {
+      writeProjectHooks(projectDir, "hooks:\n  - { event: session.idle, actions: [{ notify: idle }] }\n")
+      for (const version of ["0.74.0", "0.79.3", "0.80.4", "1.11.0"]) {
+        const harness = new FakePiHarness(projectDir)
+        harness.register(version)
+        harness.idle = false
+        const end = (stopReason: string) => harness.emit("agent_end", { messages: [{ role: "assistant", stopReason }] })
+        await harness.agentStart()
+        await end("error")
+        harness.pendingMessages = true
+        await end("stop")
+        if (harness.notifications.length) return { ok: false, detail: `${version}: premature idle` }
+        harness.pendingMessages = false
+        await end("stop")
+        const legacy = version === "0.74.0" || version === "0.79.3"
+        if (harness.notifications.length !== (legacy ? 1 : 0)) return { ok: false, detail: `${version}: wrong idle timing` }
+        harness.idle = true
+        await harness.agentSettled()
+        if (harness.notifications.join() !== "idle") return { ok: false, detail: `${version}: expected exactly one idle` }
+      }
+      return { ok: true }
+    }),
+  },
+  {
+    name: "Pi 0.74 shutdown waits for idle work even when the host does not await agent_end",
+    run: () => withIsolatedProject(true, async projectDir => {
+      writeProjectHooks(projectDir, `hooks:
+  - { event: session.idle, actions: [{ bash: "sleep 0.1" }, { notify: idle }] }
+  - { event: session.deleted, actions: [{ notify: deleted }] }
+`)
+      const harness = new FakePiHarness(projectDir)
+      harness.register("0.74.0")
+      harness.idle = false
+      await harness.agentStart()
+      const ending = harness.emit("agent_end", { messages: [{ role: "assistant", stopReason: "stop" }] })
+      harness.idle = true
+      await harness.sessionShutdown("quit")
+      const atShutdown = harness.notifications.join()
+      await ending
+      return atShutdown === "idle,deleted" ? { ok: true } : { ok: false, detail: atShutdown }
+    }),
+  },
+  ...(["pi", "omp"] as const).map(host => ({
+    name: `${host} overlapping turns consume idle changes once and finish before a switch or shutdown`,
+    run: () => withIsolatedProject(true, async projectDir => {
+      writeProjectHooks(projectDir, `hooks:
+  - event: session.idle
+    conditions: [{ matchesAnyPath: first.ts }]
+    actions: [{ bash: "sleep 0.1" }, { notify: first }]
+  - event: session.idle
+    conditions: [{ matchesAnyPath: second.ts }]
+    actions: [{ notify: second }]
+  - { event: session.deleted, actions: [{ notify: deleted }] }
+`)
+      const harness = new FakePiHarness(projectDir, "overlap", host)
+      harness.register()
+      const turn = async (path: string) => {
+        await harness.agentStart()
+        await harness.toolResult("write", path, { path })
+        if (host === "omp") await harness.sessionStop()
+      }
+      await turn("first.ts")
+      const first = harness.agentEnd()
+      await turn("second.ts")
+      const second = harness.agentEnd()
+      await harness.sessionShutdown(host === "pi" ? "new" : "quit")
+      const actual = harness.notifications.join()
+      await Promise.all([first, second])
+      return actual === "first,second,deleted" ? { ok: true } : { ok: false, detail: actual }
+    }),
+  })),
   {
     name: "session.idle waits for agent_settled when agent_end is not yet idle",
     run: async () =>
@@ -660,8 +770,8 @@ const cases: Case[] = [
           : { ok: false, detail: `notifications=${JSON.stringify(harness.notifications)}` }
       }),
   },
-  {
-    name: "OMP session.deleted preserves reasons and deduplicates switch shutdown pairs",
+  ...(["pi", "omp"] as const).map(host => ({
+    name: `${host} session.deleted uses the confirmed shutdown reason and runs once`,
     run: async () =>
       await withIsolatedProject(true, async (projectDir) => {
         writeProjectHooks(
@@ -678,9 +788,11 @@ const cases: Case[] = [
         process.env.PI_YAML_HOOKS_DEBUG = "1"
         process.env.PI_YAML_HOOKS_LOG_FILE = logFile
         try {
-          const harness = new FakePiHarness(projectDir, "session-1", "omp")
+          const harness = new FakePiHarness(projectDir, "session-1", host)
           harness.register()
-          await harness.sessionBeforeSwitch("new")
+          await harness.sessionBeforeSwitch("resume")
+          assert.deepEqual(harness.notifications, [], "a switch can still be cancelled")
+          await harness.sessionShutdown("new")
           await harness.sessionShutdown("new")
           harness.replaceSession("session-2")
           await harness.sessionShutdown("quit")
@@ -711,7 +823,7 @@ const cases: Case[] = [
           else process.env.PI_YAML_HOOKS_LOG_FILE = previousLogFile
         }
       }),
-  },
+  })),
   {
     name: "OMP cancelled before_switch defers deletion until a successful session_switch",
     run: async () =>
@@ -902,6 +1014,63 @@ const cases: Case[] = [
       }),
   },
   {
+    name: "OMP reports applied AST files on the tool that applied them, including partial Bash resolutions",
+    run: () => withIsolatedProject(true, async projectDir => {
+      const events = ["file.changed", "tool.after.ast_edit", "tool.after.resolve", "tool.after.bash", "session.idle"]
+      writeProjectHooks(projectDir, JSON.stringify({ hooks: events.map(event => ({
+        event, actions: [{ bash: `printf '%s\\n' "$(cat)" >> results.ndjson` }],
+      })) }))
+      const harness = new FakePiHarness(projectDir, "s", "omp")
+      harness.register()
+      await harness.agentStart()
+      const applied = { applied: true, totalReplacements: 2, files: ["a.ts", "b.ts", "a.ts", "", 42, "xd://internal", "bad\0path"] }
+      const resolution = { action: "apply", sourceToolName: "ast_edit", sourceResultDetails: applied }
+      const command = { tool: "resolve", mode: "execute", exitCode: 1, inner: resolution }
+      await harness.toolResult("ast_edit", "preview", { paths: ["*.ts"] }, { ...applied, applied: false })
+      await harness.toolResult("resolve", "reject", {}, { ...resolution, action: "discard" })
+      await harness.toolResult("resolve", "other", {}, { ...resolution, sourceToolName: "other" })
+      await harness.toolResult("ast_edit", "stale", {}, { ...applied, totalReplacements: 0 })
+      await harness.toolResult("bash", "help", {}, { toolCommands: [null, { ...command, mode: "help" }] })
+      await harness.emit("tool_result", { toolName: "bash", toolCallId: "partial", isError: true,
+        input: { command: "touch c.ts; resolve 'apply'" }, details: { toolCommands: [command] } })
+      await harness.toolResult("ast_edit", "direct", {}, { ...applied, files: ["d.ts"] })
+      await harness.toolResult("resolve", "resolve", {}, { ...resolution, sourceResultDetails: { ...applied, files: ["e.ts"] } })
+      await harness.sessionStop()
+      await harness.agentEnd()
+      const rows = readFileSync(path.join(projectDir, "results.ndjson"), "utf8").trim().split("\n").map(line => JSON.parse(line))
+      assert.deepEqual(rows.map(row => [row.event, row.tool_name, row.files]), [
+        ["tool.after.ast_edit", "ast_edit", undefined], ["tool.after.resolve", "resolve", undefined],
+        ["tool.after.resolve", "resolve", undefined], ["tool.after.ast_edit", "ast_edit", undefined],
+        ["tool.after.bash", "bash", undefined],
+        ["file.changed", "bash", ["c.ts", "a.ts", "b.ts"]], ["tool.after.bash", "bash", ["c.ts", "a.ts", "b.ts"]],
+        ["file.changed", "ast_edit", ["d.ts"]], ["tool.after.ast_edit", "ast_edit", ["d.ts"]],
+        ["file.changed", "resolve", ["e.ts"]], ["tool.after.resolve", "resolve", ["e.ts"]],
+        ["session.idle", undefined, ["c.ts", "a.ts", "b.ts", "d.ts", "e.ts"]],
+      ])
+      assert.deepEqual(rows[5].changes, [{ operation: "create", path: "c.ts" }, { operation: "modify", path: "a.ts" }, { operation: "modify", path: "b.ts" }])
+      return { ok: true }
+    }),
+  },
+  ...(["pi", "omp"] as const).map(host => ({
+    name: `${host} failed custom mutation tools still emit after-hooks but no inferred changes`,
+    run: () => withIsolatedProject(true, async projectDir => {
+      writeProjectHooks(projectDir, `hooks:
+  - { event: file.changed, actions: [{ notify: changed }] }
+  - { event: tool.after.*, actions: [{ notify: after }] }
+  - { event: tool.after.*, conditions: [{ matchesAnyPath: "**/*.ts" }], actions: [{ notify: path }] }`)
+      const harness = new FakePiHarness(projectDir, "s", host)
+      harness.register()
+      for (const toolName of ["multiedit", "patch", "apply_patch"]) {
+        const input = { patchText: "*** Begin Patch\n*** Add File: src/a.ts\n*** End Patch", edits: [{ path: "src/b.ts" }] }
+        await harness.toolCall(toolName, toolName, input)
+        await harness.emit("tool_result", { toolName, toolCallId: toolName, input, isError: true })
+        await harness.toolResult(toolName, `ok-${toolName}`, input)
+      }
+      assert.deepEqual(harness.notifications, Array(3).fill(["after", "changed", "after", "path"]).flat())
+      return { ok: true }
+    }),
+  })),
+  {
     name: "OMP edit result details drive hashline and apply_patch file.changed paths",
     run: async () =>
       await withIsolatedProject(true, async (projectDir) => {
@@ -951,6 +1120,44 @@ const cases: Case[] = [
           ? { ok: true }
           : { ok: false, detail: `notifications=${JSON.stringify(harness.notifications)}` }
       }),
+  },
+  {
+    name: "OMP remembers an unused fork's ancestry before switching to another session",
+    run: () => withIsolatedProject(true, async projectDir => {
+      writeProjectHooks(projectDir, `hooks:
+  - { event: session.deleted, scope: main, actions: [{ notify: main }] }
+  - { event: session.deleted, scope: child, actions: [{ notify: child }] }
+`)
+      const harness = new FakePiHarness(projectDir, "unused-fork", "omp")
+      harness.parentSession = "00000000-0000-7000-8000-000000000004"
+      harness.register()
+      await harness.sessionStart("resume")
+      await harness.sessionBeforeSwitch("resume")
+      harness.replaceSession("other-session")
+      await harness.sessionSwitch("resume")
+      const actual = harness.notifications.join()
+      return actual === "child" ? { ok: true } : { ok: false, detail: actual }
+    }),
+  },
+  {
+    name: "OMP fork with a parent UUID runs only child hooks, even for a late result",
+    run: () => withIsolatedProject(true, async projectDir => {
+      writeProjectHooks(projectDir, `hooks:
+  - { event: tool.before.read, scope: main, actions: [{ notify: main-before }] }
+  - { event: tool.before.read, scope: child, actions: [{ notify: child-before }] }
+  - { event: tool.after.read, scope: main, actions: [{ notify: main-after }] }
+  - { event: tool.after.read, scope: child, actions: [{ notify: child-after }] }
+`)
+      const harness = new FakePiHarness(projectDir, "omp-fork", "omp")
+      harness.parentSession = "00000000-0000-7000-8000-000000000003"
+      harness.register()
+      await harness.toolCall("read", "fork-read", { path: "test.ts" })
+      harness.replaceSession("another-session")
+      await harness.sessionSwitch("resume")
+      await harness.toolResult("read", "fork-read", { path: "test.ts" })
+      const actual = harness.notifications.join(",")
+      return actual === "child-before,child-after" ? { ok: true } : { ok: false, detail: actual }
+    }),
   },
   {
     name: "late child tool_result keeps source lineage after the manager switches",
@@ -1293,61 +1500,40 @@ const cases: Case[] = [
       }),
   },
   {
-    name: "session.deleted cleanup runs once across before_switch and shutdown",
-    run: async () =>
-      await withIsolatedProject(true, async (projectDir) => {
-        writeProjectHooks(
-          projectDir,
-          `hooks:
-  - event: session.deleted
-    actions:
-      - notify: "deleted"
-`,
-        )
-
-        const harness = new FakePiHarness(projectDir)
-        harness.register()
-        await harness.sessionBeforeSwitch()
-        await harness.sessionShutdown()
-
-        const expected = JSON.stringify(["deleted"])
-        return JSON.stringify(harness.notifications) === expected
-          ? { ok: true }
-          : { ok: false, detail: `notifications=${JSON.stringify(harness.notifications)}` }
-      }),
+    name: "OMP resumes follow-ups and runs cleanup again after an immediate switch back",
+    run: () => withIsolatedProject(true, async projectDir => {
+      writeProjectHooks(projectDir, `hooks:
+  - { event: session.deleted, actions: [{ notify: deleted }] }
+  - { event: tool.before.read, actions: [{ tool: { name: read } }] }
+`)
+      const harness = new FakePiHarness(projectDir, "one", "omp")
+      harness.register()
+      for (const id of ["two", "one"]) {
+        await harness.sessionBeforeSwitch("resume")
+        harness.replaceSession(id)
+        await harness.sessionSwitch("resume")
+      }
+      await harness.toolCall("read", "resumed-read", { path: "test.ts" })
+      assert.equal(harness.userMessages.length, 1)
+      await harness.sessionShutdown("quit")
+      assert.deepEqual(harness.notifications, ["deleted", "deleted", "deleted"])
+      return { ok: true }
+    }),
   },
-  {
-    // P1-4: PI's session_shutdown/session_before_switch carry a `reason`
-    // field. The adapter must pass it through to hooks intact (we verify
-    // by firing each event with a representative reason and confirming
-    // the cleanup hook still runs exactly once).
-    name: "session.deleted forwards PI's reason for shutdown and before_switch",
-    run: async () =>
-      await withIsolatedProject(true, async (projectDir) => {
-        writeProjectHooks(
-          projectDir,
-          `hooks:
-  - event: session.deleted
-    actions:
-      - notify: "deleted-with-reason"
-`,
-        )
-
-        const harness = new FakePiHarness(projectDir)
-        harness.register()
-        // session_before_switch fires first with reason="new" (PI emits this
-        // when /new replaces the session); session_shutdown follows with
-        // reason="new" — the dedupe in markSessionDeleted means only the
-        // first reaches the runtime.
-        await harness.sessionBeforeSwitch("new")
-        await harness.sessionShutdown("new")
-
-        const ok = harness.notifications.length === 1 && harness.notifications[0] === "deleted-with-reason"
-        return ok
-          ? { ok: true }
-          : { ok: false, detail: `notifications=${JSON.stringify(harness.notifications)}` }
-      }),
-  },
+  ...(["pi", "omp"] as const).map(host => ({
+    name: `${host} scoped cleanup cannot send a follow-up to a closing session`,
+    run: () => withIsolatedProject(true, async projectDir => {
+      writeProjectHooks(projectDir, `hooks:
+  - { event: session.deleted, scope: main, actions: [{ notify: closing }, { tool: { name: read } }] }
+`)
+      const harness = new FakePiHarness(projectDir, "closing", host)
+      harness.register()
+      await harness.sessionShutdown("quit")
+      assert.deepEqual(harness.notifications, ["closing"])
+      assert.deepEqual(harness.userMessages, [])
+      return { ok: true }
+    }),
+  })),
   {
     name: "opt-in user_bash interception blocks destructive commands via pre-bash hooks",
     run: async () =>

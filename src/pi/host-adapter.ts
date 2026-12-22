@@ -32,6 +32,7 @@ import { getRootSessionId } from "./session-lineage.js";
 export type ReadonlySessionManager = ExtensionContext["sessionManager"];
 
 export interface HostAdapterOptions {
+  readonly capabilities?: HostCapabilities;
   readonly scheduleDeadline?: (callback: () => void, delayMs: number) => () => void;
 }
 
@@ -53,7 +54,7 @@ export function createHostAdapter(
   const logger = getPiHooksLogger();
   const isOmp = getHookHostProfile().kind === "omp";
   const hostKind: HookHostKind = isOmp ? "omp" : "pi";
-  const capabilities = detectHostCapabilities(hostKind);
+  const capabilities = options.capabilities ?? detectHostCapabilities(hostKind);
   const scheduleDeadline = options.scheduleDeadline ?? ((callback: () => void, delayMs: number): (() => void) => {
     const timer = setTimeout(callback, delayMs);
     return () => clearTimeout(timer);
@@ -83,66 +84,47 @@ export function createHostAdapter(
           `action: stop on tool.after.* or session.idle is a no-op on PI.`,
       );
     },
-    getRootSessionId: (sessionId: string): string => getRootSessionId(sessionId, getSessionManager()),
+    getRootSessionId: (sessionId: string): string => getRootSessionId(sessionId, getSessionManager(), hostKind),
     runBash: (request: BashExecutionRequest): Promise<BashHookResult> =>
       executeBashHook({ ...request, projectDir: request.projectDir || projectDir }),
-    sendPrompt: (sessionId: string, text: string): HostDeliveryResult => {
-      // PI's sendUserMessage always targets the current session. For tool:
-      // actions runIn: "current" this matches the runtime's intent; runIn:
-      // "main" cannot be honoured from a subprocess-less extension and is
-      // treated the same as "current".
-      // P2-8 fix: check sessions match BEFORE calling sendUserMessage.
-      // Previously the call was made first and then the result was
-      // downgraded if the session mismatched, which queued a follow-up
-      // prompt in the WRONG session as a side effect. Skip the call when
-      // the live session does not match the requested target — the runtime
-      // can degrade gracefully instead.
+    sendPrompt: (sessionId, text) => {
+      // sendUserMessage always targets the live session. Check before sending.
       const currentSessionId = safeGetSessionId(getSessionManager());
       if (!currentSessionId || currentSessionId !== sessionId) {
-        const detail = {
+        const details = {
           requestedSessionId: sessionId,
           ...(currentSessionId ? { currentSessionId } : {}),
-          text,
         };
-        logger.debug(
-          "host_send_prompt",
-          "Skipped sendUserMessage because the live PI session no longer matches the hook's target.",
-          {
-            cwd: projectDir,
-            details: detail,
-          },
-        );
-        return {
-          status: "degraded",
-          reason: "current_session_only",
-          details: {
-            requestedSessionId: sessionId,
-            ...(currentSessionId ? { currentSessionId } : {}),
-          },
-        };
+        logger.debug("host_send_prompt", "The current session changed before delivery.", { cwd: projectDir, sessionId, details });
+        return { status: "degraded", reason: "current_session_only", details };
       }
 
-      try {
-        sendPromptWithDelivery(pi, text, hostKind, capabilities, warnPromptDeliveryFallback);
-        logger.info("host_send_prompt", "Queued follow-up prompt in the current PI session.", {
-          cwd: projectDir,
-          details: { sessionId, text },
+      const deliverAs = resolvePromptDelivery(hostKind, capabilities);
+      const fields = { cwd: projectDir, sessionId, details: { deliverAs } };
+      // The prompt and host errors can contain the original, unredacted arguments.
+      const reportFailure = (error: unknown) => {
+        const stale = isStaleSessionBoundError(error);
+        const dropped = error instanceof Error && error.name === "PromptDroppedError";
+        logger.error("host_send_prompt", "sendUserMessage failed.", {
+          ...fields, details: { deliverAs, staleSessionContext: stale, error: dropped ? "PromptDroppedError" : "send_failed" },
         });
+        return stale;
+      };
+      try {
+        const send = (pi as unknown as PromptDeliveryApi).sendUserMessage(text, { deliverAs });
+        if (send) {
+          // An idle OMP aside runs a whole turn. Waiting here can block that
+          // turn's own idle hook. Retrying a failed send can duplicate it.
+          void send.then(
+            () => logger.info("host_send_prompt", "Host accepted the follow-up prompt.", fields),
+            reportFailure,
+          );
+          return { status: "pending" };
+        }
         return { status: "accepted" };
       } catch (error) {
-        const message = error instanceof Error ? error.message : String(error);
-        logger.error("host_send_prompt", "sendUserMessage failed.", {
-          cwd: projectDir,
-          details: { text, error: message, staleSessionContext: isStaleSessionBoundError(error) },
-        });
-        if (isStaleSessionBoundError(error)) {
-          return {
-            status: "degraded",
-            reason: "stale_session_context",
-            details: { text, error: message },
-          };
-        }
-        throw new Error(`sendUserMessage failed: ${message}`);
+        if (reportFailure(error)) return { status: "degraded", reason: "stale_session_context" };
+        throw new Error("sendUserMessage failed.", { cause: error });
       }
     },
     notify: (text: string, level?: HookNotifyLevel): HostDeliveryResult => {
@@ -385,41 +367,4 @@ export function resolvePromptDelivery(
   capabilities: HostCapabilities,
 ): "followUp" | "aside" {
   return kind === "omp" && capabilities.asideDelivery ? "aside" : "followUp";
-}
-
-function sendPromptWithDelivery(
-  pi: ExtensionAPI,
-  text: string,
-  kind: HookHostKind,
-  capabilities: HostCapabilities,
-  warnFallback: (message: string) => void,
-): void {
-  const api = pi as unknown as PromptDeliveryApi;
-  if (resolvePromptDelivery(kind, capabilities) === "followUp") {
-    api.sendUserMessage(text, { deliverAs: "followUp" });
-    return;
-  }
-  try {
-    api.sendUserMessage(text, { deliverAs: "aside" });
-  } catch (error) {
-    if (isStaleSessionBoundError(error)) {
-      throw error;
-    }
-    warnFallback(
-      `[pi-yaml-hooks] the host rejected deliverAs: "aside" for a tool: action; fell back to followUp.`
-    );
-    api.sendUserMessage(text, { deliverAs: "followUp" });
-  }
-}
-
-const warnedPromptDeliveryFallback = new Set<string>();
-
-function warnPromptDeliveryFallback(message: string): void {
-  if (warnedPromptDeliveryFallback.has(message)) {
-    return;
-  }
-  warnedPromptDeliveryFallback.add(message);
-  // eslint-disable-next-line no-console
-  console.warn(message);
-  getPiHooksLogger().warn("host_prompt_delivery_fallback", message, {});
 }

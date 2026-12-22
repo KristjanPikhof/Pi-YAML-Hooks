@@ -15,7 +15,6 @@ import {
   dispatchHooks,
   dispatchToolHooks,
   summarizeChanges,
-  type DispatchState,
 } from "./runtime/dispatch.js"
 import {
   createGlobMatcherCache,
@@ -59,6 +58,8 @@ export interface ToolExecuteAfterInput {
   readonly sessionID?: string
   readonly callID: string
   readonly args?: Record<string, unknown>
+  /** Explicit host results take priority over inference, including an empty set. */
+  readonly changes?: readonly FileChange[]
   readonly sessionMetadata?: BashSessionMetadata
 }
 
@@ -82,6 +83,8 @@ export interface RuntimeActionContext {
   readonly changes?: readonly FileChange[]
   readonly toolName?: string
   readonly toolArgs?: Record<string, unknown>
+  /** Shared only by the wildcard and named hooks of one agent tool call. */
+  readonly revision?: { readonly enabled: boolean; args?: Record<string, unknown> }
   readonly sourceSessionID?: string
   readonly targetSessionID?: string
   readonly pathMatchContext?: PathMatchContext
@@ -98,8 +101,6 @@ export interface HookExecutionResult {
   readonly blockReason?: string
   readonly stopSession?: boolean
   readonly additionalContext?: readonly string[]
-  /** Replacement tool arguments contributed by `action: modify` hooks. */
-  readonly toolArgs?: Record<string, unknown>
 }
 
 export interface HookMatchDecision {
@@ -146,6 +147,7 @@ export interface CreateHooksRuntimeOptions {
   readonly initialWatchPaths?: readonly string[]
   readonly reloadDiscoveredHooks?: boolean
   readonly executeBash?: ExecuteBashHook
+  readonly toolArgsRewrite?: boolean
   readonly synchronousBashBudgetMs?: number
   readonly now?: () => number
   readonly configDiscovery?: Omit<HookConfigDiscoveryOptions, "projectDir">
@@ -228,7 +230,7 @@ export function createHooksRuntime(host: HostAdapter, options: CreateHooksRuntim
     options.synchronousBashBudgetMs === undefined
       ? undefined
       : { deadline: now() + options.synchronousBashBudgetMs, now }
-  const dispatchStates = new Map<string, DispatchState>()
+  const dispatchStates = new Map<string, Promise<HookExecutionResult>>()
   const asyncQueues = new Map<string, AsyncQueueState>()
   const actionRecursionGuards = new AsyncLocalStorage<Set<string>>()
   // Per-runtime dedup set for the async + action: stop one-shot warning so
@@ -241,11 +243,6 @@ export function createHooksRuntime(host: HostAdapter, options: CreateHooksRuntim
   const boundGlobMatcher: GlobMatcher = (filePath, pattern) =>
     getGlobMatcher(globMatcherCache, pattern)(filePath)
 
-  // Bind the per-runtime mutable state into invokers so the entry-point
-  // handlers below can call dispatch with just the per-event arguments.
-  // This is a pure refactor of the cascade-style call sites in the original
-  // factory — every call still flows through the same exported
-  // `dispatchHooks` / `dispatchToolHooks` functions in `runtime/dispatch.ts`.
   const invokeDispatchHooks = (
     activeHooks: HookMap,
     event: HookEvent,
@@ -276,23 +273,13 @@ export function createHooksRuntime(host: HostAdapter, options: CreateHooksRuntim
     toolName: string,
     sessionID: string,
     context: RuntimeActionContext,
-  ): Promise<HookExecutionResult> =>
-    dispatchToolHooks(
-      activeHooks,
-      state,
-      host,
-      projectDir,
-      runBashHook,
-      dispatchStates,
-      actionRecursionGuards,
-      asyncQueues,
-      warnedAsyncStopSources,
-      phase,
-      toolName,
-      sessionID,
-      context,
-      boundGlobMatcher,
-    )
+  ): Promise<HookExecutionResult> => {
+    // Resuming a session doesn't emit session.created. A new call is live;
+    // a late result can still belong to a session the host has left.
+    if (phase === "before") state.rememberSession(sessionID)
+    return dispatchToolHooks(activeHooks, phase, toolName, (selected, event) =>
+      invokeDispatchHooks(selected, event, sessionID, context, { canBlock: phase === "before" }))
+  }
 
   function refreshHooks(): HookMap {
     if (options.hooks && !shouldReloadDiscoveredHooks) {
@@ -360,6 +347,7 @@ export function createHooksRuntime(host: HostAdapter, options: CreateHooksRuntim
 
   return {
     "user.prompt.submit": async (input: UserPromptSubmitInput): Promise<UserPromptSubmitOutput> => {
+      state.rememberSession(input.sessionID)
       const synchronousBashBudget = createSynchronousBashBudget()
       const activeHooks = refreshHooks()
       const promptBytes = Buffer.byteLength(input.prompt, "utf8")
@@ -408,7 +396,7 @@ export function createHooksRuntime(host: HostAdapter, options: CreateHooksRuntim
       }
 
       const toolArgs = eventOutput.args ?? {}
-      state.setPendingToolCall(eventInput.callID, sessionID, toolArgs)
+      const revision: NonNullable<RuntimeActionContext["revision"]> = { enabled: options.toolArgsRewrite !== false }
       logger.debug("dispatch_start", "Dispatching pre-tool hooks.", {
         cwd: projectDir,
         event: `tool.before.${eventInput.tool}`,
@@ -420,12 +408,12 @@ export function createHooksRuntime(host: HostAdapter, options: CreateHooksRuntim
       const result = await invokeDispatchToolHooks(activeHooks, "before", eventInput.tool, sessionID, {
         toolName: eventInput.tool,
         toolArgs,
+        revision,
         sessionMetadata: eventInput.sessionMetadata,
         synchronousBashBudget,
       })
 
       if (result.blocked) {
-        state.consumePendingToolCall(eventInput.callID)
         logger.warn("dispatch_end", "Pre-tool dispatch blocked the tool call.", {
           cwd: projectDir,
           event: `tool.before.${eventInput.tool}`,
@@ -439,17 +427,18 @@ export function createHooksRuntime(host: HostAdapter, options: CreateHooksRuntim
         throw new Error(result.blockReason ?? "Blocked by hook")
       }
 
-      // `action: modify` hooks surface replacement arguments here instead of
-      // blocking. A blocked call returns early above, so a revision is never
-      // applied alongside a block.
-      if (result.toolArgs && Object.keys(result.toolArgs).length > 0) {
-        eventOutput.modifiedArgs = result.toolArgs
+      // Unsupported hosts still receive the revision for the one-time warning.
+      // Guards and pending-call fallback must see only arguments that can run.
+      state.setPendingToolCall(eventInput.callID, sessionID,
+        revision.enabled && revision.args ? { ...toolArgs, ...revision.args } : toolArgs)
+      if (revision.args) {
+        eventOutput.modifiedArgs = revision.args
         logger.info("dispatch_end", "Pre-tool dispatch supplied replacement tool arguments.", {
           cwd: projectDir,
           event: `tool.before.${eventInput.tool}`,
           sessionId: sessionID,
           toolName: eventInput.tool,
-          details: { callID: eventInput.callID, argKeys: Object.keys(result.toolArgs) },
+          details: { callID: eventInput.callID, argKeys: Object.keys(revision.args) },
         })
       }
 
@@ -475,7 +464,7 @@ export function createHooksRuntime(host: HostAdapter, options: CreateHooksRuntim
 
       const pending = state.consumePendingToolCall(eventInput.callID)
       const toolArgs = resolveToolArgs(eventInput.args, pending?.toolArgs)
-      const changes = getToolFileChanges(eventInput.tool, toolArgs)
+      const changes = eventInput.changes ?? getToolFileChanges(eventInput.tool, toolArgs)
       const files = changes.length > 0 ? getChangedPaths(changes) : undefined
 
       logger.debug("dispatch_start", "Dispatching post-tool hooks.", {
@@ -556,13 +545,9 @@ export function createHooksRuntime(host: HostAdapter, options: CreateHooksRuntim
           return
         }
 
-        // P1-3 fix: when `parentID` is omitted (the PI adapter no longer
-        // forwards `header.parentSession`, which was a file path rather than
-        // a session ID), seed the SessionRecord without a parentID so the
-        // runtime defers lineage resolution to `host.getRootSessionId`. When
-        // a host does provide a parentID, honour it as-is.
+        // Without an explicit parent ID the host resolves ancestry on demand.
         const parentID = pickString(info?.parentID)
-        state.rememberSession(sessionID, parentID === undefined ? undefined : parentID)
+        state.rememberSession(sessionID, parentID)
         logger.debug("dispatch_start", "Dispatching session.created hooks.", {
           cwd: projectDir,
           event: "session.created",
@@ -580,14 +565,8 @@ export function createHooksRuntime(host: HostAdapter, options: CreateHooksRuntim
           return
         }
 
-        state.rememberSession(sessionID, pickString(info?.parentID) ?? undefined)
         state.deleteSession(sessionID)
-        // P1-4 fix: surface the `reason` PI emits on session_shutdown /
-        // session_before_switch (e.g. "quit", "reload", "new", "resume",
-        // "fork") in dispatch telemetry so operators can tell graceful
-        // shutdowns apart from /new|/resume|/fork transitions. The reason
-        // travels with the envelope but is otherwise advisory; hook
-        // matching is unaffected.
+        // The host's reason is advisory and only appears in telemetry.
         const deletedReason = pickString(properties.reason)
         logger.debug("dispatch_start", "Dispatching session.deleted hooks.", {
           cwd: projectDir,

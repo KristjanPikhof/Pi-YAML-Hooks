@@ -6,7 +6,8 @@ VALID_FIXTURE="$ROOT_DIR/scripts/smoke/pi-runtime-smoke-hooks.yaml"
 INVALID_FIXTURE="$ROOT_DIR/scripts/smoke/pi-runtime-smoke-invalid-hooks.yaml"
 MODE="manual"
 MANUAL_DIR=""
-PI_TARGET_VERSION="${PI_TARGET_VERSION:-1.10.0}"
+CURRENT_PI_VERSION="1.11.0"
+PI_TARGET_VERSION="${PI_TARGET_VERSION:-$CURRENT_PI_VERSION}"
 
 case "${1:-}" in
   --automated)
@@ -23,9 +24,9 @@ Usage:
   bash scripts/smoke/pi-runtime-smoke.sh --automated
   bash scripts/smoke/pi-runtime-smoke.sh [--manual] [smoke-directory]
 
---automated packs the package, installs it through Pi's native package/settings
-flow in an isolated HOME, drives RPC and PTY sessions, asserts runtime evidence,
-and removes all temporary state. Manual mode prepares an isolated project and a
+--automated packs and installs through Pi in an isolated HOME. Pi 1.x runs RPC
+and PTY checks. Set PI_TARGET_VERSION to a matching 0.x CLI on PATH for a
+print-mode lifecycle, fork and resume check. Manual mode prepares a project and a
 checklist without modifying the real Pi configuration.
 EOF
     exit 0
@@ -125,10 +126,12 @@ Pi settings. The package must appear in both \`pi list\` and
 \`$agent_dir/settings.json\`.
 
 \`\`\`bash
-HOME="$isolated_home" USERPROFILE="$isolated_home" npm_config_cache="$smoke_dir/npm-cache" npm pack --pack-destination "$smoke_dir/artifact"
-HOME="$isolated_home" USERPROFILE="$isolated_home" PI_CODING_AGENT_DIR="$agent_dir" \\
-  pi install "npm:pi-yaml-hooks@file:$smoke_dir/artifact/<packed-tarball>.tgz"
-HOME="$isolated_home" USERPROFILE="$isolated_home" PI_CODING_AGENT_DIR="$agent_dir" pi list
+smoke_env=(HOME="$isolated_home" USERPROFILE="$isolated_home" PI_CODING_AGENT_DIR="$agent_dir"
+  npm_config_cache="$smoke_dir/npm-cache" npm_config_prefix="$smoke_dir/npm-prefix" NPM_CONFIG_PREFIX="$smoke_dir/npm-prefix")
+env "\${smoke_env[@]}" npm pack --pack-destination "$smoke_dir/artifact"
+[[ "\$(env "\${smoke_env[@]}" npm root -g)" == "$smoke_dir/npm-prefix/lib/node_modules" ]] &&
+  env "\${smoke_env[@]}" pi install "npm:pi-yaml-hooks@file:$smoke_dir/artifact/<packed-tarball>.tgz"
+env "\${smoke_env[@]}" pi list
 \`\`\`
 
 Start Pi from \`$project_dir\` first without a trust entry and confirm that the
@@ -138,8 +141,7 @@ project hook file is rejected. Run \`/hooks-trust\`, restart Pi, then exercise
 
 \`\`\`bash
 cd "$project_dir"
-HOME="$isolated_home" USERPROFILE="$isolated_home" PI_CODING_AGENT_DIR="$agent_dir" \\
-PI_YAML_HOOKS_DEBUG=1 PI_YAML_HOOKS_ENABLE_USER_BASH=1 pi --offline
+env "\${smoke_env[@]}" PI_YAML_HOOKS_DEBUG=1 PI_YAML_HOOKS_ENABLE_USER_BASH=1 pi --offline
 \`\`\`
 
 Record tool before/after/file.changed events, session lifecycle events, prompt
@@ -413,9 +415,14 @@ try {
     await rpc("prompt", { message: "Run the deterministic runtime smoke tool sequence now." });
     await waitUntilIdle();
     await waitForNewExactEvent("session.idle", idleRowsBeforePrompt);
+    const deletedBeforeSwitch = countExactEvent("session.deleted");
+    const vetoed = await rpc("new_session");
+    if (!vetoed.data.cancelled || countExactEvent("session.deleted") !== deletedBeforeSwitch) {
+      throw new Error("a cancelled new_session must leave the session active");
+    }
     const newSession = await rpc("new_session");
     if (newSession.data.cancelled !== false) throw new Error(`new_session cancelled: ${JSON.stringify(newSession.data)}`);
-    await sleep(500);
+    if (countExactEvent("session.deleted") !== deletedBeforeSwitch + 1) throw new Error("expected exactly one cleanup on new_session");
   } else if (mode === "invalid") {
     await rpc("get_commands");
     await slash("/hooks-validate");
@@ -523,30 +530,36 @@ if pid == 0:
 fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", 32, 120, 0, 0))
 os.set_blocking(fd, False)
 data = bytearray()
-def collect(seconds):
-    deadline = time.time() + seconds
-    while time.time() < deadline:
+def collect(seconds, marker=None):
+    start = len(data)
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
         readable, _, _ = select.select([fd], [], [], 0.1)
         if fd in readable:
             try:
                 chunk = os.read(fd, 65536)
             except OSError:
-                return
+                break
             if not chunk:
-                return
+                break
             data.extend(chunk)
-collect(2.0)
+            if marker and data.find(marker, start) >= 0:
+                return
+    if marker:
+        os.kill(pid, signal.SIGTERM)
+        sys.exit(f"Pi TUI did not display {marker!r}")
+
+# Pi installs completion after session_start, before listing extensions.
+collect(15, b"[Extensions]")
 os.write(fd, b"/hooks-st")
-collect(1.0)
+collect(5, b"/hooks-status")
 os.write(fd, b"\t")
-collect(0.5)
+collect(5, b"/hooks-status")
 os.write(fd, b"\r")
-collect(0.5)
-os.write(fd, b"\r")
-collect(1.5)
+collect(5, b"Hooks status for")
 os.write(fd, b"!printf 'tui-user-bash\\n' > .pi/hooks-smoke/tui-user-bash.txt")
 os.write(fd, b"\r")
-collect(1.0)
+collect(5, b"Allow this bash command")
 os.write(fd, b"\r")
 user_bash_marker = os.path.join(project_dir, ".pi", "hooks-smoke", "tui-user-bash.txt")
 for _ in range(25):
@@ -614,7 +627,7 @@ run_automated() {
   local real_home="${HOME:?HOME must be set}"
   local pi_bin
   pi_bin="$(command -v pi)"
-  local smoke_root
+  # The EXIT trap can run after this function's locals go out of scope.
   smoke_root="$(mktemp -d "${TMPDIR:-/tmp}/pi-yaml-hooks-pi-automated.XXXXXX")"
   smoke_root="$(cd "$smoke_root" && pwd -P)"
   local isolated_home="$smoke_root/home"
@@ -632,16 +645,17 @@ run_automated() {
   local checkout_snapshot_before
   local checkout_snapshot_after
   local trust_file="$agent_dir/trusted-projects.json"
-  local mock_pid=""
+  mock_pid=""
   local pass_count=0
   local interactive_row=""
-  local cleanup_complete=0
   local isolated_env=(
     HOME="$isolated_home"
     USERPROFILE="$isolated_home"
     PI_CODING_AGENT_DIR="$agent_dir"
     npm_config_cache="$smoke_root/npm-cache"
     npm_config_userconfig="$smoke_root/npmrc"
+    npm_config_prefix="$smoke_root/npm-prefix"
+    NPM_CONFIG_PREFIX="$smoke_root/npm-prefix"
     npm_config_global=false
     NPM_CONFIG_GLOBAL=false
   )
@@ -651,11 +665,17 @@ run_automated() {
       kill "$mock_pid" >/dev/null 2>&1 || true
       wait "$mock_pid" >/dev/null 2>&1 || true
     fi
-    if [[ "$cleanup_complete" -eq 0 ]]; then
-      rm -rf "$smoke_root"
-    fi
+    rm -rf "$smoke_root"
   }
-  trap cleanup EXIT INT TERM
+  trap cleanup EXIT
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+
+  finish_cleanup() {
+    cleanup
+    trap - EXIT INT TERM
+    [[ ! -e "$smoke_root" ]] || fail "temporary smoke root remains after cleanup: $smoke_root"
+  }
 
   mkdir -p "$agent_dir/hook" "$(dirname "$project_config")" "$evidence_dir" "$artifact_dir" "$transcript_dir" "$sessions_dir"
   printf 'seed for Pi read tool\n' > "$evidence_dir/seed.txt"
@@ -709,6 +729,8 @@ NODE
   local install_out="$transcript_dir/pi-install.txt"
   (
     cd "$project_dir"
+    # Pi 0.74 runs npm install -g even with a custom agent directory.
+    [[ "$(env "${isolated_env[@]}" npm root -g)" == "$smoke_root/npm-prefix/lib/node_modules" ]] || fail "npm global root escaped smoke directory"
     env "${isolated_env[@]}" "$pi_bin" install "$package_source"
   ) > "$install_out" 2>&1
   assert_contains "$install_out" "Installed $package_source"
@@ -720,6 +742,9 @@ NODE
   ) > "$list_out" 2>&1
   assert_contains "$list_out" "$package_source"
   local installed_package="$agent_dir/npm/node_modules/pi-yaml-hooks"
+  if [[ "$PI_TARGET_VERSION" == 0.* && ! -d "$installed_package" ]]; then
+    installed_package="$smoke_root/npm-prefix/lib/node_modules/pi-yaml-hooks"
+  fi
   assert_dir "$installed_package"
   assert_file "$installed_package/package.json"
   local installed_name
@@ -803,6 +828,32 @@ NODE
   [[ "$tui_version" == "$PI_TARGET_VERSION" ]] || fail "pi-tui version mismatch: actual=$tui_version expected=$PI_TARGET_VERSION"
   [[ "$node_version" == v* ]] || fail "Node version is not exact"
 
+  check_isolation() {
+    real_home_after="$(snapshot_pi_mutation_surfaces "$real_home")"
+    [[ "$real_home_before" == "$real_home_after" ]] || fail "real HOME Pi mutation surfaces changed"
+    checkout_snapshot_after="$(snapshot_checkout_build_surfaces "$ROOT_DIR")"
+    [[ "$checkout_snapshot_before" == "$checkout_snapshot_after" ]] || fail "checkout package/dist surfaces changed during Pi smoke"
+  }
+
+  if [[ "$pi_version" == 0.* ]]; then
+    # These CLIs compare the settings version literally during offline
+    # discovery. Point only the temporary profile at the verified install.
+    node --input-type=module - "$agent_dir/settings.json" "$installed_version" <<'NODE'
+import fs from "node:fs";
+const [file, version] = process.argv.slice(2);
+const settings = JSON.parse(fs.readFileSync(file, "utf8"));
+settings.packages = [`npm:pi-yaml-hooks@${version}`];
+fs.writeFileSync(file, JSON.stringify(settings));
+NODE
+    env "${isolated_env[@]}" node "$ROOT_DIR/scripts/smoke/tool-turn.mjs" pi "$smoke_root" "$agent_dir" --lifecycle-only
+    check_isolation
+    finish_cleanup
+    printf 'PASS: Pi %s native install, print-mode lifecycle, fork, resume and cleanup; RPC and TUI excluded\n' "$pi_version"
+    return
+  elif [[ "$pi_version" == "$CURRENT_PI_VERSION" ]]; then
+    env "${isolated_env[@]}" node "$ROOT_DIR/scripts/smoke/tool-turn.mjs" pi "$smoke_root" "$agent_dir"
+  fi
+
   local mock_server="$smoke_root/mock-server.mjs"
   local mock_port_file="$smoke_root/mock-port"
   local mock_requests="$transcript_dir/mock-requests.ndjson"
@@ -870,6 +921,26 @@ EOF
 
   local trusted_rpc="$transcript_dir/trusted-rpc.ndjson"
   local trusted_err="$transcript_dir/trusted-stderr.txt"
+  # Load a second package after the plugin. A loose extension would run first
+  # and prevent the plugin from seeing the cancellable switch at all.
+  mkdir -p "$agent_dir/veto/extensions"
+  cat > "$agent_dir/veto/extensions/index.ts" <<'TS'
+export default function (pi) {
+  let first = true;
+  pi.on("session_before_switch", () => {
+    if (!first) return;
+    first = false;
+    return { cancel: true };
+  });
+}
+TS
+  node --input-type=module - "$agent_dir/settings.json" <<'NODE'
+import fs from "node:fs";
+const file = process.argv[2];
+const settings = JSON.parse(fs.readFileSync(file, "utf8"));
+settings.packages.push("./veto");
+fs.writeFileSync(file, JSON.stringify(settings));
+NODE
   env "${common_env[@]}" node "$rpc_driver" "$pi_bin" "$project_dir" "$trusted_rpc" "$trusted_err" trusted "$sessions_dir/trusted" "$events_file"
   assert_contains "$trusted_rpc" "Project trusted: yes"
   assert_contains "$trusted_rpc" "$global_config"
@@ -882,6 +953,7 @@ EOF
   assert_contains "$trusted_rpc" '"method":"notify"'
   assert_contains "$trusted_rpc" '"method":"setStatus"'
   assert_contains "$trusted_rpc" '"command":"new_session"'
+  assert_contains "$trusted_rpc" '"cancelled":true'
   assert_contains "$trusted_rpc" '"cancelled":false'
   assert_file "$default_log"
   assert_file "$evidence_dir/rpc-bash.txt"
@@ -1066,10 +1138,7 @@ NODE
     [[ ! -e "$inactive_dir/settings.json" ]] || fail "settings leaked into $inactive_dir"
   done
 
-  real_home_after="$(snapshot_pi_mutation_surfaces "$real_home")"
-  [[ "$real_home_before" == "$real_home_after" ]] || fail "real HOME Pi mutation surfaces changed"
-  checkout_snapshot_after="$(snapshot_checkout_build_surfaces "$ROOT_DIR")"
-  [[ "$checkout_snapshot_before" == "$checkout_snapshot_after" ]] || fail "checkout package/dist surfaces changed during Pi smoke"
+  check_isolation
 
   pass_count=$((pass_count + 1))
   printf 'A23P PASS — packed artifact installed by native Pi package/settings flow; package=%s@%s sha256=%s source=%s installed=%s\n' "$packed_name" "$packed_version" "$artifact_sha256" "$package_source" "$installed_package"
@@ -1078,16 +1147,7 @@ NODE
   printf 'A24P NO_BUILTINS — native package commands/diagnostics/lifecycle with --no-builtin-tools; %s\n' "$no_builtins_lifecycle"
   printf 'A24P INTERACTIVE %s\n' "$interactive_row"
 
-  if [[ -n "$mock_pid" ]] && kill -0 "$mock_pid" >/dev/null 2>&1; then
-    kill "$mock_pid" >/dev/null 2>&1 || true
-    wait "$mock_pid" >/dev/null 2>&1 || true
-  fi
-  mock_pid=""
-  rm -rf "$smoke_root"
-  cleanup_complete=1
-  trap - EXIT INT TERM
-  [[ ! -e "$smoke_root" ]] || fail "temporary smoke root remains after cleanup: $smoke_root"
-  [[ "$real_home_before" == "$real_home_after" ]] || fail "real HOME changed"
+  finish_cleanup
 
   pass_count=$((pass_count + 1))
   printf 'A25P PASS — cleanup removed temp HOME/install/processes/package-stage; real_HOME_snapshot=%s checkout_snapshot=%s temp_removed=%s\n' "$real_home_after" "$checkout_snapshot_after" "$smoke_root"
