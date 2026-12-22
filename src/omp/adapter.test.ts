@@ -900,6 +900,35 @@ const cases: Case[] = [
       return atShutdown === "idle,deleted" ? { ok: true } : { ok: false, detail: atShutdown }
     }),
   },
+  ...[false, true].map(writeAgain => ({
+    name: `OMP child abort consumes only its own snapshot before ${writeAgain ? "another write" : "a no-op"}`,
+    run: () => withSandbox(async ({ projectDir, defaultAgentDir }) => {
+      writeOmpProjectHooks(projectDir, `hooks:
+  - event: session.idle
+    scope: child
+    actions:
+      - bash: sleep 0.1 && echo "$(cat)" >> snapshots
+  - { event: session.idle, conditions: [{ matchesAnyPath: a.ts }], actions: [{ notify: once }] }
+  - { event: session.deleted, actions: [{ notify: closed }] }
+`)
+      writeTrust(defaultAgentDir, projectDir)
+      const harness = new FakeOmpHarness(projectDir, defaultAgentDir)
+      harness.agent = { kind: "sub", depth: 1 }
+      harness.register()
+      await harness.agentStart()
+      await harness.toolResult("write", "first", { path: "a.ts" })
+      const abort = harness.emit("agent_end", { messages: [{ role: "assistant", stopReason: "aborted" }] })
+      await harness.agentStart()
+      if (writeAgain) await harness.toolResult("write", "second", { path: "b.ts" })
+      const done = harness.agentEnd()
+      await harness.sessionShutdown("quit")
+      const rows = readFileSync(path.join(projectDir, "snapshots"), "utf8").trim().split("\n")
+      const files = rows.map(line => JSON.parse(line).files ?? [])
+      await Promise.all([abort, done])
+      return JSON.stringify(files) === JSON.stringify([["a.ts"], writeAgain ? ["b.ts"] : []]) &&
+        harness.notifications.join() === "once,closed" ? { ok: true } : { ok: false, detail: JSON.stringify(files) }
+    }),
+  })),
   {
     name: "only a terminal OMP abort can substitute for session_stop on the main agent",
     run: () => withSandbox(async ({ projectDir, defaultAgentDir }) => {
