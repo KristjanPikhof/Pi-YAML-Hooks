@@ -334,73 +334,33 @@ function serializeFileChange(change: FileChange): string {
   return `${change.operation}:${change.path}`
 }
 
-/**
- * P3 secret hygiene: redact known-sensitive keys from a tool_args object
- * before serialise. Returns a shallow-cloned object with sensitive values
- * replaced by `"[REDACTED]"`. Recursive over nested objects/arrays.
- */
-const SENSITIVE_KEY_PATTERNS: readonly RegExp[] = [
-  /^password$/i,
-  /^token$/i,
-  /^api[_-]?key$/i,
-  /^secret$/i,
-  /^authorization$/i,
-  /^auth$/i,
-  /^private[_-]?key$/i,
-  /^bearer$/i,
-]
-
-const REDACTED = "[REDACTED]"
+const SENSITIVE_KEY = /^(?:password|token|api[_-]?key|secret|authorization|auth|private[_-]?key|bearer)$/i
 const TOOL_ARGS_MAX_BYTES = 64 * 1024
 const TOOL_ARGS_TRUNCATED_PLACEHOLDER = "[pi-yaml-hooks: tool_args truncated]"
 
-function isSensitiveKey(key: string): boolean {
-  return SENSITIVE_KEY_PATTERNS.some((pattern) => pattern.test(key))
+/** JSON replacer for Bash input and diagnostics. Visit every field that would be serialized. */
+export function redactSensitiveField(key: string, value: unknown): unknown {
+  return SENSITIVE_KEY.test(key) ? "[REDACTED]" : value
 }
 
-function redactValue(value: unknown, depth: number): unknown {
-  if (depth > 8) {
-    return value
-  }
-  if (Array.isArray(value)) {
-    return value.map((item) => redactValue(item, depth + 1))
-  }
-  if (value && typeof value === "object") {
-    const out: Record<string, unknown> = {}
-    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
-      out[k] = isSensitiveKey(k) ? REDACTED : redactValue(v, depth + 1)
-    }
-    return out
-  }
-  return value
-}
-
-/**
- * Returns a shallow-cloned tool_args with sensitive keys redacted and the
- * total JSON-serialized size capped at `TOOL_ARGS_MAX_BYTES` (64 KiB). If
- * the JSON exceeds the cap the result collapses to a single-key placeholder
- * indicating truncation.
- */
+/** Return the redacted JSON copy, or a marker if it can't be sent to a hook. */
 export function sanitizeToolArgsForSerialization(
   toolArgs: Record<string, unknown> | undefined,
 ): Record<string, unknown> | undefined {
   if (!toolArgs) {
     return toolArgs
   }
-  const redacted = redactValue(toolArgs, 0) as Record<string, unknown>
-  let json: string
   try {
-    json = JSON.stringify(redacted)
+    const json = JSON.stringify(toolArgs, redactSensitiveField)
+    const bytes = Buffer.byteLength(json, "utf8")
+    if (bytes <= TOOL_ARGS_MAX_BYTES) return JSON.parse(json)
+    return {
+      _pi_hooks_tool_args_truncated: true,
+      _pi_hooks_tool_args_original_byte_length: bytes,
+      _pi_hooks_tool_args_max_byte_length: TOOL_ARGS_MAX_BYTES,
+      note: TOOL_ARGS_TRUNCATED_PLACEHOLDER,
+    }
   } catch {
     return { _pi_hooks_tool_args_unserialisable: true }
-  }
-  if (Buffer.byteLength(json, "utf8") <= TOOL_ARGS_MAX_BYTES) {
-    return redacted
-  }
-  return {
-    _pi_hooks_tool_args_truncated: true,
-    _pi_hooks_tool_args_original_byte_length: Buffer.byteLength(json, "utf8"),
-    _pi_hooks_tool_args_max_byte_length: TOOL_ARGS_MAX_BYTES,
-    note: TOOL_ARGS_TRUNCATED_PLACEHOLDER,
   }
 }

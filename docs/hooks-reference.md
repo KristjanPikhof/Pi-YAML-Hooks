@@ -323,7 +323,9 @@ Every bash action receives a JSON object on stdin:
 ]
 ```
 
-The runtime redacts sensitive fields in `tool_args` and caps it at 64 KiB. The full stdin limit defaults to 256 KiB. If the payload is too large, the script receives reduced JSON with `_pi_hooks_truncated: true`. Check that flag and any required fields before making decisions. Treat the input as private even after redaction.
+The runtime replaces values under keys such as `token`, `password`, `api_key` and `authorization` with `[REDACTED]`, including inside nested objects and arrays. Command strings and file contents can still contain private text.
+
+Check for missing fields before making decisions. When `tool_args` exceeds 64 KiB, the runtime replaces it with an object containing `_pi_hooks_tool_args_truncated: true`. If the full input exceeds the stdin limit (256 KiB by default), the script receives reduced JSON with `_pi_hooks_truncated: true`.
 
 ## Bash environment
 

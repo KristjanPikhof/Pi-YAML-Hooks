@@ -152,6 +152,24 @@ const cases: Case[] = [
     },
   },
   {
+    name: "deep tool arguments keep ordinary values and redact secrets without mutating the host input",
+    run: () => {
+      const leaf = { token: "fixture-value", path: "keep.ts" }
+      let nested: unknown = leaf
+      for (let i = 0; i < 10; i++) nested = [nested]
+      const out = JSON.stringify(sanitizeToolArgsForSerialization({ nested }))
+      return { ok: out.includes("keep.ts") && out.includes("[REDACTED]") && !out.includes("fixture-value") && leaf.token === "fixture-value" }
+    },
+  },
+  {
+    name: "cyclic tool arguments produce a marker instead of breaking dispatch",
+    run: () => {
+      const args: Record<string, unknown> = {}
+      args.self = args
+      return { ok: sanitizeToolArgsForSerialization(args)?._pi_hooks_tool_args_unserialisable === true }
+    },
+  },
+  {
     name: "secret-hygiene: caps oversized JSON at 64 KiB with truncation marker",
     run: () => {
       const big = "x".repeat(70 * 1024)
