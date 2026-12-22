@@ -41,6 +41,7 @@ function createPromptRuntimeRegistry(
 ): RuntimeRegistry {
   const runtime = { "user.prompt.submit": dispatch } as HooksRuntime
   return {
+    capabilities: { toolArgsRewrite: false, asideDelivery: false },
     getRuntimeFor: () => runtime,
     getHookLoadFor: (cwd) => loadDiscoveredHooksSnapshot({ projectDir: cwd }),
     rememberContext: () => {},

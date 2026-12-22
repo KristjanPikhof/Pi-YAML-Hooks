@@ -73,7 +73,6 @@ export function registerAdapter(
   runtimeRegistry?: RuntimeRegistry,
 ): void {
   const logger = getPiHooksLogger();
-  const capabilities = detectHostCapabilities(hostKind);
 
   if (process.platform === "win32") {
     // eslint-disable-next-line no-console
@@ -106,7 +105,7 @@ export function registerAdapter(
     details: { platform: process.platform, nodeVersion: process.version },
   });
 
-  const { getRuntimeFor, rememberContext } = runtimeRegistry ?? createRuntimeRegistry(pi);
+  const { getRuntimeFor, rememberContext, capabilities } = runtimeRegistry ?? createRuntimeRegistry(pi, detectHostCapabilities(hostKind));
 
   const callIdsToSessionIds: ToolCallSessionMap = new Map();
 

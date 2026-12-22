@@ -2,10 +2,9 @@
  * Host capabilities that only exist on newer Pi/OMP SDKs.
  *
  * The extension ships with `peerDependencies: "*"`, so it must degrade to a
- * documented no-op on older hosts instead of assuming the newest API. The SDK
- * version is read from the resolved host package on disk: the packages do not
- * export a version symbol through their `exports` map, and a runtime import of
- * one host's package would break the other host's install.
+ * documented no-op on older hosts. Native entries supply the running host's
+ * VERSION. Only fall back to package resolution for callers without a version:
+ * a standalone install may have neither SDK, or a different one on disk.
  */
 import { readFileSync } from "node:fs"
 import path from "node:path"

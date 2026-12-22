@@ -32,6 +32,7 @@ import { getRootSessionId } from "./session-lineage.js";
 export type ReadonlySessionManager = ExtensionContext["sessionManager"];
 
 export interface HostAdapterOptions {
+  readonly capabilities?: HostCapabilities;
   readonly scheduleDeadline?: (callback: () => void, delayMs: number) => () => void;
 }
 
@@ -53,7 +54,7 @@ export function createHostAdapter(
   const logger = getPiHooksLogger();
   const isOmp = getHookHostProfile().kind === "omp";
   const hostKind: HookHostKind = isOmp ? "omp" : "pi";
-  const capabilities = detectHostCapabilities(hostKind);
+  const capabilities = options.capabilities ?? detectHostCapabilities(hostKind);
   const scheduleDeadline = options.scheduleDeadline ?? ((callback: () => void, delayMs: number): (() => void) => {
     const timer = setTimeout(callback, delayMs);
     return () => clearTimeout(timer);

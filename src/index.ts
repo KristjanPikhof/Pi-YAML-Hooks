@@ -18,6 +18,7 @@ import { registerAdapter } from "./pi/adapter.js";
 import { registerHookAutocomplete } from "./pi/autocomplete.js";
 import { registerCommands } from "./pi/commands.js";
 import { registerHookDiagnostics } from "./pi/diagnostics.js";
+import { detectHostCapabilities } from "./pi/host-capabilities.js";
 import { registerPromptSupport } from "./pi/prompt-support.js";
 import { createRuntimeRegistry } from "./pi/runtime-registry.js";
 
@@ -28,9 +29,10 @@ export type HookExtensionHostProfile =
 export function registerHooksExtension(
   pi: ExtensionAPI,
   profile: HookExtensionHostProfile = { kind: "pi" },
+  hostVersion?: string,
 ): void {
   const configuredProfile = configureHookHostProfile(profile);
-  const runtimeRegistry = createRuntimeRegistry(pi);
+  const runtimeRegistry = createRuntimeRegistry(pi, detectHostCapabilities(configuredProfile.kind, hostVersion));
   registerHookDiagnostics(pi);
   registerPromptSupport(pi, runtimeRegistry);
   registerCommands(pi);

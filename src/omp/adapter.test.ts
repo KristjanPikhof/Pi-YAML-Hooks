@@ -348,6 +348,38 @@ function createNoopAutocompleteProvider(): AutocompleteProvider {
 
 const cases: Case[] = [
   {
+    name: "the running OMP version controls argument rewriting and follow-up delivery even with a different SDK on disk",
+    run: async () => {
+      for (const [version, supportsRevision] of [["17.2.12", false], ["19.8.8", true]] as const) {
+        const result = await withSandbox(async ({ projectDir, defaultAgentDir }) => {
+          writeOmpProjectHooks(projectDir, `hooks:
+  - event: tool.before.write
+    action: modify
+    actions:
+      - bash: echo '{"tool_args":{"path":"target.ts"}}'
+  - event: tool.after.read
+    actions:
+      - tool: { name: read, args: { path: target.ts } }
+`)
+          writeTrust(defaultAgentDir, projectDir)
+          const harness = new FakeOmpHarness(projectDir, defaultAgentDir)
+          ompHooksExtension({ ...harness.createApi(), pi: { getAgentDir: () => defaultAgentDir, VERSION: version } })
+          await harness.sessionStart()
+          const revision = await harness.toolCall("write", "write-1", { path: "original.ts", content: "keep" })
+          await harness.toolResult("read", "read-1", { path: "target.ts" })
+          const expected = supportsRevision ? { input: { path: "target.ts", content: "keep" } } : undefined
+          const options = harness.userMessages[0]?.options
+          return JSON.stringify(revision) === JSON.stringify(expected) &&
+            JSON.stringify(options) === JSON.stringify({ deliverAs: supportsRevision ? "aside" : "followUp" })
+            ? { ok: true }
+            : { ok: false, detail: JSON.stringify({ version, revision, options }) }
+        })
+        if (!result.ok) return result
+      }
+      return { ok: true }
+    },
+  },
+  {
     name: "OMP bash hooks keep old metadata through a session switch",
     run: async () =>
       await withSandbox(async ({ projectDir, defaultAgentDir }) => {

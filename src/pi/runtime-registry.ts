@@ -31,6 +31,7 @@ import {
 } from "../core/runtime.js";
 import { sendHookDiagnostics } from "./diagnostics.js";
 import { createHostAdapter, type ReadonlySessionManager } from "./host-adapter.js";
+import type { HostCapabilities } from "./host-capabilities.js";
 
 const MAX_CWD_ENTRIES = 8;
 
@@ -39,13 +40,14 @@ export function resolveSynchronousBashBudgetMs(hostKind: HookHostKind): number |
 }
 
 export interface RuntimeRegistry {
+  readonly capabilities: HostCapabilities;
   getRuntimeFor(cwd: string): HooksRuntime;
   getHookLoadFor(cwd: string): HookLoadSnapshot;
   rememberContext(cwd: string, ctx: ExtensionContext): void;
   getLatestContext(cwd: string): ExtensionContext | undefined;
 }
 
-export function createRuntimeRegistry(pi: ExtensionAPI): RuntimeRegistry {
+export function createRuntimeRegistry(pi: ExtensionAPI, capabilities: HostCapabilities): RuntimeRegistry {
   const logger = getPiHooksLogger();
 
   // Runtime is created lazily on the first event so that `ctx.cwd` is
@@ -134,7 +136,7 @@ export function createRuntimeRegistry(pi: ExtensionAPI): RuntimeRegistry {
       // /fork get the correct lineage.
       const getLiveSessionManager = (): ReadonlySessionManager | undefined =>
         latestContexts.get(cwd)?.sessionManager;
-      const host = createHostAdapter(pi, cwd, getLiveSessionManager, () => latestContexts.get(cwd));
+      const host = createHostAdapter(pi, cwd, getLiveSessionManager, () => latestContexts.get(cwd), { capabilities });
       const loaded = preparedLoads.get(cwd) ?? loadDiscoveredHooksSnapshot({ projectDir: cwd });
       preparedLoads.delete(cwd);
       if (loaded.advisories.length > 0) {
@@ -214,6 +216,7 @@ export function createRuntimeRegistry(pi: ExtensionAPI): RuntimeRegistry {
   }
 
   return {
+    capabilities,
     getRuntimeFor,
     getHookLoadFor,
     rememberContext,
