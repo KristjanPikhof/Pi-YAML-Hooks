@@ -173,6 +173,33 @@ async function checkGuard() {
   console.log(`${host} packaged guard: protected files unchanged, safe edit applied, one nonblocking warning`)
 }
 
+async function checkPartialEdit() {
+  const events = ["file.changed", "tool.after.*", "tool.after.edit", "session.idle"]
+  const hooks = events.flatMap(event => [
+    { event, actions: [record] },
+    ...["a.ts", "b.ts"].map(file => ({
+      event, conditions: [{ matchesAnyPath: file }], actions: [{ bash: `echo '${event}' >> ${file}.hits` }],
+    })),
+  ])
+  const input = edit("a.ts").input + "\n" + edit("b.ts").input.replace("initial", "no match here")
+  const project = scenario("partial", { hooks }, [["edit", { input }]], { "a.ts": "initial\n", "b.ts": "initial\n" })
+  await runTurnIn(project, [])
+  assert.equal(requests.length, 2)
+  assert.match(JSON.stringify(JSON.parse(requests[1]).messages.at(-1).content), /rejected/i)
+  const read = file => readFileSync(path.join(project, file), "utf8")
+  assert.equal(read("a.ts"), "edited\n")
+  assert.equal(read("b.ts"), "initial\n")
+  const rows = read("events.ndjson").trim().split("\n").map(JSON.parse)
+  assert.deepEqual(rows.map(row => row.event), events)
+  for (const row of rows) {
+    assert.deepEqual(row.files, [path.join(row.cwd, "a.ts")])
+    assert.deepEqual(row.changes, [{ operation: "modify", path: row.files[0] }])
+  }
+  assert.equal(read("a.ts.hits").trim().split("\n").length, 4)
+  assert.ok(!existsSync(path.join(project, "b.ts.hits")))
+  console.log("omp mixed rejection: A edited, B unchanged, A only on " + events.join(", ") + ", B matches 0")
+}
+
 const sessions = () => readFileSync(path.join(cwd, "sessions.tsv"), "utf8").trim().split("\n").map(line => line.split("\t"))
 writeFileSync(models, JSON.stringify({ providers: { smoke } }), { flag: "wx" })
 let rows
@@ -223,6 +250,7 @@ try {
     console.log("omp task: parent and subagent scopes verified without session files")
   }
   if (!lifecycleOnly) await checkGuard()
+  if (!lifecycleOnly && !isPi) await checkPartialEdit()
 } finally {
   server.closeAllConnections()
   server.close()
