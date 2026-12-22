@@ -170,7 +170,7 @@ const handleTool: ActionHandler = async ({
     if (!delivery) return { blocked: false }
     const toolFields = { ...fields, toolName: action.tool.name }
     if (delivery.status === "pending") {
-      logger.debug("action_result", "Follow-up prompt delivery is pending.", toolFields)
+      logger.debug("action_result", "Follow-up prompt delivery is pending.", { ...toolFields, details: { args } })
       return { blocked: false }
     }
     const details = {
