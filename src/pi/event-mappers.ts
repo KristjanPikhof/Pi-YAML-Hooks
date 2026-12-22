@@ -117,7 +117,12 @@ function normalizePiPath(args: Record<string, unknown>, path: string): Record<st
       return withAuthoritativeMutationArgs(args, { edits: [] });
     }
   }
-  return path === args.path ? args : { ...args, path };
+  // Pi's replacements describe text within one file. A path or operation
+  // inside an untrusted request entry must not override the patch header.
+  const edits = args.edits;
+  const textOnly = Array.isArray(edits) && edits.every(edit =>
+    edit && typeof edit === "object" && Object.keys(edit).every(key => key === "oldText" || key === "newText"));
+  return withAuthoritativeMutationArgs(args, textOnly ? { path, edits } : { path });
 }
 
 function normalizeToolResultArgs(event: ToolResultEvent, hostKind: HookHostKind): Record<string, unknown> {
@@ -176,18 +181,18 @@ function normalizeToolResultArgs(event: ToolResultEvent, hostKind: HookHostKind)
   }
 
   const normalizedDetail = normalizeOmpEditDetail(details);
-  if (normalizedDetail) return { ...args, ...normalizedDetail };
+  if (normalizedDetail) return withAuthoritativeMutationArgs(args, normalizedDetail);
   if (hostKind === "pi" && typeof args.path === "string") {
     // Only trust Pi's single-file patch with identical old and new names.
     const patch = details.patch;
     const applied = typeof patch === "string" ? /^--- ([^\r\n]+)\r?\n\+\+\+ \1\r?\n@@ /.exec(patch)?.[1] : undefined;
-    return normalizePiPath(args, applied ?? args.path);
+    if (applied || args.path.startsWith("file://")) return normalizePiPath(args, applied ?? args.path);
   }
   return args;
 }
 
 /**
- * OMP result details describe what actually reached disk, so requested
+ * Host result details describe what actually reached disk, so requested
  * mutation paths must not survive alongside authoritative results. An empty
  * successful set must also remain a non-empty args envelope (`{ edits: [] }`)
  * so the runtime neither parses the raw request nor falls back to pending args.
@@ -208,6 +213,8 @@ function withAuthoritativeMutationArgs(
     move: _move,
     rename: _rename,
     toPath: _toPath,
+    op: _op,
+    operation: _operation,
     ...safeArgs
   } = args;
 

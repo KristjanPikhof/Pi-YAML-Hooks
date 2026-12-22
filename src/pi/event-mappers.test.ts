@@ -23,6 +23,24 @@ const MUTATION_ARG_KEYS = [
 ] as const;
 
 const cases: Case[] = [
+  ...(["pi", "omp"] as const).map(host => ({
+    name: `${host} applied edit wins over conflicting request paths and operations`,
+    run: () => {
+      const input = {
+        path: "requested.ts", filePath: "alias.ts", fromPath: "stale.ts", operation: "delete",
+        edits: [{ path: "other.ts", oldText: "old", newText: "new" }], requestTag: "keep",
+      };
+      const details = host === "pi"
+        ? { patch: "--- actual.ts\n+++ actual.ts\n@@ -1 +1 @@\n-old\n+new\n" }
+        : { path: "actual.ts" };
+      const event = { toolName: "edit", input, details } as unknown as ToolResultMapperEvent;
+      const { args = {} } = mapToolResultToAfterInput(event, "session", undefined, host);
+      const changes = getToolFileChanges("edit", args);
+      const ok = changes.length === 1 && changes[0].operation === "modify" && changes[0].path === "actual.ts"
+        && args.requestTag === "keep" && input.edits[0].path === "other.ts";
+      return ok ? { ok: true } : { ok: false, detail: JSON.stringify({ args, changes }) };
+    },
+  })),
   {
     name: "Pi reports the spelling it edited, including literal @, Unicode spaces and local file URLs",
     run: () => {
@@ -52,7 +70,7 @@ const cases: Case[] = [
         ["write", "file:///repo/failed.ts", true, []],
         ["edit", "missing.ts", true, []],
       ] as const) {
-        const mapped = mapToolResultToAfterInput({ toolName, input: { path }, isError } as unknown as ToolResultMapperEvent, "pi");
+        const mapped = mapToolResultToAfterInput({ toolName, input: { path, file_path: "alias.ts" }, isError } as unknown as ToolResultMapperEvent, "pi");
         const paths = getToolAffectedPaths(mapped.tool, mapped.args ?? {});
         if (JSON.stringify(paths) !== JSON.stringify(expected)) return { ok: false, detail: JSON.stringify({ path, paths }) };
       }
