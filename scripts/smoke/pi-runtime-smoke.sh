@@ -6,7 +6,8 @@ VALID_FIXTURE="$ROOT_DIR/scripts/smoke/pi-runtime-smoke-hooks.yaml"
 INVALID_FIXTURE="$ROOT_DIR/scripts/smoke/pi-runtime-smoke-invalid-hooks.yaml"
 MODE="manual"
 MANUAL_DIR=""
-PI_TARGET_VERSION="${PI_TARGET_VERSION:-1.10.0}"
+CURRENT_PI_VERSION="1.11.0"
+PI_TARGET_VERSION="${PI_TARGET_VERSION:-$CURRENT_PI_VERSION}"
 
 case "${1:-}" in
   --automated)
@@ -802,6 +803,10 @@ NODE
   [[ "$coding_agent_version" == "$PI_TARGET_VERSION" ]] || fail "coding-agent version mismatch: actual=$coding_agent_version expected=$PI_TARGET_VERSION"
   [[ "$tui_version" == "$PI_TARGET_VERSION" ]] || fail "pi-tui version mismatch: actual=$tui_version expected=$PI_TARGET_VERSION"
   [[ "$node_version" == v* ]] || fail "Node version is not exact"
+
+  if [[ "$pi_version" == "$CURRENT_PI_VERSION" ]]; then
+    env "${isolated_env[@]}" node "$ROOT_DIR/scripts/smoke/tool-turn.mjs" pi "$smoke_root" "$agent_dir"
+  fi
 
   local mock_server="$smoke_root/mock-server.mjs"
   local mock_port_file="$smoke_root/mock-port"

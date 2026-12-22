@@ -1,0 +1,118 @@
+// Run only from the native smokes, after package discovery in their temporary HOME.
+import assert from "node:assert/strict"
+import { execFile } from "node:child_process"
+import { once } from "node:events"
+import { existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs"
+import { createServer } from "node:http"
+import path from "node:path"
+import { promisify } from "node:util"
+
+const [host, root, agentDir] = process.argv.slice(2)
+assert.ok(host === "pi" || host === "omp")
+assert.equal(path.resolve(process.env.HOME), path.resolve(root, "home"))
+assert.ok(path.resolve(agentDir).startsWith(`${path.resolve(root)}/`))
+const isPi = host === "pi"
+const cwd = path.join(root, "tool-turn")
+const config = path.join(cwd, `.${host}`, "hook")
+const models = path.join(agentDir, isPi ? "models.json" : "models.yml")
+const target = isPi ? "@types/会議　メモ.ts" : "@types/generated.ts"
+const edited = "@types/space test.ts"
+mkdirSync(config, { recursive: true })
+mkdirSync(path.join(cwd, "@types"))
+writeFileSync(path.join(cwd, edited), "initial\n")
+
+const record = { bash: `printf '%s\\n' "$(cat)" >> events.ndjson` }
+const hooks = [
+  ...["session.created", "session.idle", "session.deleted", "tool.before.*", "tool.after.*"].map(event => ({ event, actions: [record] })),
+  { event: "user.prompt.submit", actions: [{ bash: "echo same-turn-context" }] },
+  { event: "tool.before.write", action: "modify", actions: [{ bash: `echo '{"tool_args":{"path":"${target}"}}'` }] },
+  { event: "tool.before.bash", action: "stop", actions: [{ bash: "if grep -q 'touch blocked'; then echo blocked-by-hook >&2; exit 2; fi" }] },
+  { event: "tool.before.grep", actions: [{ confirm: { message: "Allow search?" } }] },
+  { event: "tool.after.read", actions: [{ tool: { name: "read", args: { path: "follow-up-marker" } } }] },
+  { event: "tool.after.write", async: true, actions: [{ bash: "touch async-ran" }] },
+  { event: "file.changed", scope: "main", conditions: ["matchesCodeFiles", { matchesAnyPath: "@types/**" }, { matchesAllPaths: "**/*.ts" }], actions: [record] },
+  { event: "file.changed", scope: "child", actions: [{ bash: "touch wrong-scope" }] },
+]
+writeFileSync(path.join(config, "hooks.yaml"), JSON.stringify({ hooks }))
+
+// Let each tool finish before requesting the next one. Only the model is simulated.
+const edit = path => isPi
+  ? { path, edits: [{ oldText: "initial", newText: "edited" }] }
+  : { input: `@@:open ${path}\n@@:find\ninitial\n@@:rep\nedited` }
+const calls = [
+  ["write", { path: "requested.ts", content: "written\n" }],
+  ["bash", { command: "touch blocked" }],
+  ["grep", { pattern: "written", path: target }],
+  ["read", { path: target }],
+  ["bash", { command: "touch @types/shell.ts" }],
+  ["edit", edit(isPi ? "@types/space　test.ts" : edited)],
+  ["edit", edit("@types/missing.ts")],
+]
+const requests = []
+const server = createServer(async (req, res) => {
+  if (!req.url.endsWith("/chat/completions")) return res.writeHead(404).end()
+  let body = ""
+  req.setEncoding("utf8")
+  for await (const chunk of req) body += chunk
+  const call = calls[requests.length]
+  requests.push(body)
+  const id = `smoke-${requests.length}`
+  const delta = call ? {
+    role: "assistant",
+    tool_calls: [{ index: 0, id, type: "function", function: { name: call[0], arguments: JSON.stringify(call[1]) } }],
+  } : { role: "assistant", content: "Done." }
+  res.writeHead(200, { "content-type": "text/event-stream" })
+  for (const choice of [{ delta, finish_reason: null }, { delta: {}, finish_reason: call ? "tool_calls" : "stop" }]) {
+    const chunk = { id, model: "smoke-model", object: "chat.completion.chunk", created: 1, choices: [{ index: 0, ...choice }] }
+    res.write(`data: ${JSON.stringify(chunk)}\n\n`)
+  }
+  res.end("data: [DONE]\n\n")
+})
+server.listen(0, "127.0.0.1")
+await once(server, "listening")
+const smoke = {
+  baseUrl: `http://127.0.0.1:${server.address().port}/v1`, api: "openai-completions", apiKey: "smoke-key",
+  models: [{ id: "smoke-model", name: "Smoke Model", input: ["text"], reasoning: false, contextWindow: 128000, maxTokens: 4000 }],
+}
+writeFileSync(models, JSON.stringify({ providers: { smoke } }), { flag: "wx" })
+try {
+  const args = isPi ? ["--provider", "smoke", "--model", "smoke-model"] : ["--no-title", "--no-lsp", "--model", "smoke/smoke-model"]
+  const run = promisify(execFile)(host, ["--offline", "--no-session", "--no-context-files", "--tools", "write,read,bash,edit,grep", ...args, "-p", "Check hook behavior"], {
+    cwd, timeout: 60000,
+    env: {
+      PATH: process.env.PATH, HOME: process.env.HOME, USERPROFILE: process.env.HOME, TMPDIR: process.env.TMPDIR,
+      ...(isPi ? { PI_CODING_AGENT_DIR: agentDir } : { OMP_PROFILE: process.env.OMP_PROFILE, OMP_SKIP_SETUP: "1" }),
+      PI_YAML_HOOKS_TRUST_PROJECT: "1",
+    },
+  })
+  // Both CLIs read piped input until EOF before starting a turn.
+  run.child.stdin.end()
+  await run
+} finally {
+  server.closeAllConnections()
+  server.close()
+  unlinkSync(models)
+}
+
+assert.ok(requests.length > calls.length, `Only ${requests.length} model requests`)
+assert.ok(requests[0].includes("same-turn-context"), "prompt context missing")
+assert.ok(requests[2].includes("blocked-by-hook"), "bash guard did not block")
+assert.ok(requests[3].includes("Blocked by user via confirm action"), "headless confirmation did not deny")
+assert.ok(requests.at(-1).includes("follow-up-marker"), "tool follow-up missing")
+for (const name of ["requested.ts", "blocked", "wrong-scope", "@types/missing.ts"]) assert.ok(!existsSync(path.join(cwd, name)), name)
+assert.ok(existsSync(path.join(cwd, "async-ran")), "async hook did not run")
+assert.ok(existsSync(path.join(cwd, "@types/shell.ts")), "allowed bash did not run")
+assert.equal(readFileSync(path.join(cwd, target), "utf8"), "written\n")
+assert.equal(readFileSync(path.join(cwd, edited), "utf8"), "edited\n")
+const rows = readFileSync(path.join(cwd, "events.ndjson"), "utf8").trim().split("\n").map(JSON.parse)
+const events = name => rows.filter(row => row.event === name)
+const files = row => (row.files ?? []).map(file => path.isAbsolute(file) ? path.relative(row.cwd, file) : file)
+assert.equal(new Set(rows.map(row => row.session_id)).size, 1)
+assert.equal(rows[0].event, "session.created")
+assert.equal(rows.at(-1).event, "session.deleted")
+assert.deepEqual(events("tool.before.*").map(row => row.tool_name), calls.map(([name]) => name))
+assert.deepEqual(events("tool.after.*").map(row => row.tool_name), ["write", "read", "bash", "edit", "edit"])
+const changed = [target, "@types/shell.ts", edited]
+assert.deepEqual(events("file.changed").flatMap(files), changed)
+assert.deepEqual(events("session.idle").map(files), [changed])
+console.log(`${host} tool turn: ${rows.map(row => row.event).join(" -> ")}; prompt, rewrite, block, follow-up, async and paths verified`)
