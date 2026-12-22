@@ -94,11 +94,13 @@ function installIdleHandlers(pi: ExtensionAPI, deps: SessionLifecycleDeps, hostK
   pi.on("agent_end", async (event, ctx) => {
     // Keep the stop signal across pauses. Subagents skip session_stop.
     if ("willContinue" in event && event.willContinue === true) return;
+    if (hostKind === "omp" && "awaitingAsyncWork" in event && event.awaitingAsyncWork === true) return;
     const candidate = stoppedSessionId;
     stoppedSessionId = undefined;
-    if (hostKind === "omp" && !candidate && !isOmpSubagent(ctx)) return;
-
     const last = event.messages?.at(-1);
+    // OMP omits session_stop when an interrupted tool ends the turn.
+    const aborted = last?.role === "assistant" && last.stopReason === "aborted";
+    if (hostKind === "omp" && !candidate && !aborted && !isOmpSubagent(ctx)) return;
     await dispatchIdle(ctx, candidate, last?.role === "assistant" && last.stopReason === "stop");
   });
   return pendingIdle;

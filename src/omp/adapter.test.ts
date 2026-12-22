@@ -901,6 +901,34 @@ const cases: Case[] = [
     }),
   },
   {
+    name: "only a terminal OMP abort can substitute for session_stop on the main agent",
+    run: () => withSandbox(async ({ projectDir, defaultAgentDir }) => {
+      writeOmpProjectHooks(projectDir, `hooks:
+  - { event: session.idle, scope: main, actions: [{ notify: idle }] }
+  - { event: session.idle, conditions: [{ matchesAnyPath: a.ts }], actions: [{ notify: changed }] }
+`)
+      writeTrust(defaultAgentDir, projectDir)
+      const harness = new FakeOmpHarness(projectDir, defaultAgentDir)
+      harness.register()
+      await harness.agentStart()
+      await harness.toolResult("write", "a", { path: "a.ts" })
+      const aborted = { messages: [{ role: "assistant", stopReason: "aborted" }] }
+      await harness.emit("agent_end", { ...aborted, willContinue: true })
+      await harness.emit("agent_end", { ...aborted, awaitingAsyncWork: true })
+      await harness.emit("agent_end", { messages: [{ role: "assistant", stopReason: "error" }] })
+      if (harness.notifications.length) return { ok: false, detail: "premature idle" }
+      await harness.emit("agent_end", aborted)
+      if (harness.notifications.join() !== "idle,changed") return { ok: false, detail: "missed abort" }
+      await harness.emit("agent_end", aborted)
+      await harness.sessionStop()
+      await harness.agentEnd()
+      await harness.agentStart()
+      await harness.emit("agent_end", aborted)
+      const order = harness.notifications.join()
+      return order === "idle,changed,idle" ? { ok: true } : { ok: false, detail: order }
+    }),
+  },
+  {
     name: "OMP agent_end with willContinue is a pause even when the queue is empty",
     run: () => withSandbox(async ({ projectDir, defaultAgentDir }) => {
       writeOmpProjectHooks(projectDir, "hooks:\n  - { event: session.idle, actions: [{ notify: idle }] }\n")
