@@ -42,13 +42,23 @@ PATH="$PWD/node_modules/.bin:$PATH" bash scripts/smoke/pi-runtime-smoke.sh --aut
 PATH="$PWD/node_modules/.bin:$PATH" bash scripts/smoke/omp-runtime-smoke.sh
 ```
 
+To run the previous OMP version separately, put its CLI first on `PATH` for both commands. The version check prevents a different install from passing as 19.8.8.
+
+```bash
+test "$(omp --version)" = "omp/19.8.8" &&
+  OMP_EXPECTED_VERSION=19.8.8 bash scripts/smoke/omp-runtime-smoke.sh
+```
+
 Both scripts install the packed extension through the host's package manager. At the default versions they exercise config and trust paths, commands, diagnostics, RPC and headless behavior, terminal completion, opt-in human Bash interception, logs and cleanup.
 
-`scripts/smoke/tool-turn.mjs` serves scripted model responses on localhost. The real CLI uses its own tools in a temporary project. No provider key is needed. The default runs check:
+`scripts/smoke/tool-turn.mjs` serves scripted model responses on localhost. The real CLI uses its own tools in a temporary project. No provider key is needed. Look for these results in the smoke output.
 
 - Context in the actual model request, a guard on a rewritten destination, blocked and allowed commands, headless confirmation denial, follow-ups and async actions.
 - Files on disk against `file.changed` and `session.idle`, including path filters and a failed edit. OMP also previews a two-file AST edit and applies it through Bash.
-- [Session scope](./hooks-reference.md#session-scope) and metadata in a parent, fork and resumed fork. OMP also runs a `task` with `--no-session`.
+- The [guard pack](../examples/pre-tool-developer-guards/README.md) blocks protected targets, allows a safe edit and warns once for an unknown target. In a partially rejected OMP edit, only the applied file matches path filters.
+- Print and JSON send the user's request first. Check model requests for the active-turn marker, the Pi idle marker and no shutdown marker. Both hosts skip startup follow-ups in these modes. OMP skips idle follow-ups too.
+- RPC answers `get_state`, returns valid protocol frames and exits on EOF, including during confirmation. Check files after approval and refusal. On cancellation, the tool process must exit before its timeout. The next idle has no stale paths and the control follow-up reaches the model once.
+- [Session scope](./hooks-reference.md#session-scope) and metadata in a parent, fork and resumed fork. OMP also checks cancelled and successful in-process transitions, cleanup on each departure and a `task` with `--no-session`.
 
 Pi 1.11 also checks `--agent-dir` precedence, `--no-builtin-tools` and a cancelled session switch followed by a successful one. The OMP matrix sets `OMP_EXPECTED_VERSION` for each installed CLI and checks terminal completion without linking a Pi TUI package. Both OMP 19.8.8 and 19.8.9 run the scripted tool turns.
 
@@ -96,7 +106,7 @@ npm run build:publish
 npm pack --dry-run
 ```
 
-Check both host entries, exported JavaScript and declarations, source files, docs, the log helper and the two [shipped example packs](../examples/README.md). Exclude tests, TypeScript build info, stale files and the repository-only snapshot worker. If the inventory changes, update `package.json#files` and the verifier in `scripts/check-host-matrix.sh` together.
+Check both host entries, exported JavaScript and declarations, source files, docs, the log helper and the two [shipped example packs](../examples/README.md). Exclude tests, TypeScript build info, stale files and the repository-only snapshot worker. If the inventory changes, update `package.json#files` and the verifier in `scripts/check-host-matrix.sh` together. When adding tests, compare the runner's file count and total passes with `EXPECTED_TEST_FILES` and `EXPECTED_TEST_PASS`. One file can contain several Node tests.
 
 ## Timed-hook flake policy
 
