@@ -64,7 +64,9 @@ Pi 1.11 also checks `--agent-dir` precedence, `--no-builtin-tools` and a cancell
 
 ### Interactive regression checks
 
-Use a fresh home, profile, session directory and scratch project for each CLI. Launch the TUI with `--offline` and a scripted localhost provider. Use the model configuration and streaming response format in [`tool-turn.mjs`](../scripts/smoke/tool-turn.mjs). Return one tool call per request and finish with a text reply. Keep a log of requests, session IDs, events and [changed paths](./hooks-reference.md#bash-input). Repeat the OMP checks on both 19.8.8 and 19.8.9.
+Use a fresh home, profile, session directory and scratch project for each CLI. Restrict the CLI and its child processes to loopback before launching the TUI with `--offline`. OMP can still check for updates and fetch version metadata with that flag. Verify that a non-loopback connection is denied and the local model server responds. Keep the network restriction in place until the CLI exits.
+
+For the scripted localhost provider, follow the model configuration and streaming response format in [`tool-turn.mjs`](../scripts/smoke/tool-turn.mjs). Return one tool call per request and finish with a text reply. Keep a log of requests, session IDs, events and [changed paths](./hooks-reference.md#bash-input). Repeat the OMP checks on both 19.8.8 and 19.8.9.
 
 1. On `session.created`, set a status, show a notification and request a `tool:` follow-up with a unique marker. Expect both UI messages and one marked model request. Type `/hooks-st`, press Tab and run `/hooks-status`.
 2. Add `confirm:` before and after writes. Request two writes to different files. Decline the first, approve the second and decline its after-write confirmation. The approved file and a marker from a separate hook should exist. A Bash marker after the declined confirmation should be absent.
