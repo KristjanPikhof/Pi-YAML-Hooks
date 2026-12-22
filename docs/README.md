@@ -1,15 +1,14 @@
-# Documentation
+# pi-yaml-hooks guides
 
-Use this page as the documentation index for `pi-yaml-hooks`.
+New to hooks? [Install the extension and try a notification](../README.md#try-an-idle-notification). Then choose the guide for your task.
 
-| If you want to... | Read |
+| Task | Where to start |
 |---|---|
-| Install the extension or choose a config path | [Setup](./setup.md) |
-| Understand every field, event, action, and payload | [Hooks reference](./hooks-reference.md) |
-| Copy a working hook and adapt it | [Examples](./examples.md) |
-| Find out why a hook did not run | [Debugging hooks](./debugging-hooks.md) |
-| Test a release or compatibility change | [Maintaining](./maintaining.md) |
-
-Start with [Setup](./setup.md), then copy the closest configuration from [Examples](./examples.md). Keep the [Hooks reference](./hooks-reference.md) open when you need exact behavior.
-
-The top-level [README](../README.md) is the short product overview. Complete script-backed packs are under [`examples/`](../examples/).
+| Find the file the host loads | [Config paths](./setup.md#create-a-hook-file), [discovery order](./setup.md#file-discovery) and [project trust](./setup.md#trust-project-hooks) |
+| Share rules between projects | [Imports](./setup.md#import-hook-files) and [overrides](./hooks-reference.md#overrides) |
+| Write a guard or run a check | [Copyable hooks](./examples.md) and [script packs](../examples/README.md) |
+| Understand when a hook runs | [Events](./hooks-reference.md#events), [session scope](./hooks-reference.md#session-scope) and [path conditions](./hooks-reference.md#conditions) |
+| Write a shell script for a hook | [JSON input](./hooks-reference.md#bash-input), [shell environment](./hooks-reference.md#bash-environment) and [exit codes](./hooks-reference.md#bash) |
+| Change a default | [Environment variables](./setup.md#environment-variables) |
+| Find a skipped or failed hook | [Debugging hooks](./debugging-hooks.md) |
+| Verify a host upgrade or release | [Maintaining the package](./maintaining.md) |
