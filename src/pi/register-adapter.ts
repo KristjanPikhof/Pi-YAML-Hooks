@@ -1,22 +1,4 @@
-/**
- * PI adapter for pi-yaml-hooks — top-level orchestrator.
- *
- * Loads hooks.yaml via `core/load-hooks.ts`, constructs the core runtime via
- * `createHooksRuntime`, and forwards every relevant PI event into the
- * runtime's `tool.execute.before` / `tool.execute.after` / `event` dispatch
- * surface.
- *
- * file.changed is synthesized from `tool_result` events for the PI built-in
- * `write` and `edit` tools so that YAML-defined `file.changed` hooks fire on
- * file mutations.
- *
- * Windows guardrail: the bash executor depends on a POSIX bash on PATH. On
- * win32 we emit one warning and register nothing.
- *
- * Extracted from `adapter.ts` as part of the P0/P1 refactor; the public
- * `registerAdapter` symbol (and `registerPhase1Adapter` alias) are re-exported
- * through `./adapter.ts` so existing callers keep working.
- */
+/** Connect the shared hooks runtime to Pi and OMP. */
 
 import type {
   ExtensionAPI,
@@ -31,7 +13,6 @@ import type { BashSessionMetadata } from "../core/bash-types.js";
 import { getPiHooksLogger } from "../core/logger.js";
 import type { HookHostKind } from "../core/host-profile.js";
 import {
-  buildSessionIdleEvent,
   mapToolCallToBeforeInput,
   mapToolCallToBeforeOutput,
   mapToolResultToAfterInput,
@@ -47,26 +28,9 @@ import {
 } from "./runtime-registry.js";
 import { installSessionLifecycleHandlers } from "./session-lifecycle.js";
 import { getRootSessionId } from "./session-lineage.js";
-import { captureSessionMetadata, isOmpSubagent } from "./session-metadata.js";
+import { captureSessionMetadata } from "./session-metadata.js";
 import { registerUserBashInterception } from "./user-bash.js";
 
-/**
- * Register the PI adapter on the given extension API.
- *
- * Installs:
- * - `tool_call`    → runtime `tool.execute.before` (+ block-tool response)
- * - `tool_result`  → Phase 1 snapshot-hook + runtime `tool.execute.after`
- * - `agent_end` / `agent_settled` (PI), `session_stop`-armed `agent_end` (OMP)
- *                  → runtime `session.idle` (when idle + no pending messages)
- * - `session_start`→ runtime `session.created` (on new/startup)
- * - `session_shutdown` / `session_before_switch`
- *                  → Phase 1 worker flush + runtime `session.deleted`
- *                    (lossy compat shim: PI emits these on /new, /resume,
- *                    /fork too — we cannot distinguish them by source event,
- *                    but PI tags each with a `reason` field which we
- *                    forward verbatim on the envelope so hook authors can
- *                    tell graceful shutdowns from session-replacement)
- */
 export function registerAdapter(
   pi: ExtensionAPI,
   hostKind: HookHostKind = "pi",
@@ -195,87 +159,10 @@ export function registerAdapter(
     }
   });
 
-  // ---- host-specific idle lifecycle ----
-  // Pi >=0.80.4 emits agent_settled after retries and queued continuations.
-  // OMP can emit agent_end during retries, so top-level OMP sessions must
-  // first emit session_stop.
-  let sessionIdleDispatched = false;
-  let stoppedSessionId: string | undefined;
-  const pendingIdle = new Map<string, Promise<void>>();
-
-  pi.on("agent_start", () => {
-    sessionIdleDispatched = false;
-    stoppedSessionId = undefined;
-  });
-
-  const dispatchSessionIdle = async (
-    ctx: ExtensionContext,
-    expectedSessionId?: string,
-    assistantStopped = false,
-  ): Promise<void> => {
-    if (sessionIdleDispatched) return;
-
-    const sessionId = safeGetSessionId(ctx.sessionManager);
-    if (!sessionId || (expectedSessionId && sessionId !== expectedSessionId)) return;
-    if (!ctx.isIdle?.() && !(capabilities.busyAtAgentEnd && assistantStopped)) return;
-    if (ctx.hasPendingMessages && ctx.hasPendingMessages()) return;
-
-    const sessionMetadata = captureSessionMetadata(ctx, hostKind, pi);
-    rememberContext(ctx.cwd, ctx);
-    sessionIdleDispatched = true;
-    let pending: Promise<void> | undefined;
-    try {
-      const runtime = getRuntimeFor(ctx.cwd);
-      // OMP and older Pi can start another turn without awaiting agent_end.
-      // Finish consuming the prior snapshot before taking the next one. Its
-      // handler reports any failure; a failed turn must not skip the next one.
-      const previous = pendingIdle.get(sessionId);
-      const dispatch = () => runtime.event(buildSessionIdleEvent(sessionId, sessionMetadata));
-      pending = previous ? previous.then(dispatch, dispatch) : dispatch();
-      pendingIdle.set(sessionId, pending);
-      await pending;
-    } catch (error) {
-      reportDispatchFailure(logger, { cwd: ctx.cwd, event: "session.idle", sessionId }, error);
-    } finally {
-      if (pending && pendingIdle.get(sessionId) === pending) pendingIdle.delete(sessionId);
-    }
-  };
-
-  if (hostKind === "omp") {
-    const sessionStopEventApi = pi as unknown as {
-      on(event: "session_stop", handler: (_event: unknown, ctx: ExtensionContext) => void): void;
-    };
-    sessionStopEventApi.on("session_stop", (_event, ctx): void => {
-      stoppedSessionId = safeGetSessionId(ctx.sessionManager);
-    });
-  } else {
-    const settledEventApi = pi as unknown as {
-      on(event: "agent_settled", handler: (_event: unknown, ctx: ExtensionContext) => Promise<void>): void;
-    };
-    settledEventApi.on("agent_settled", async (_event, ctx): Promise<void> => {
-      await dispatchSessionIdle(ctx);
-    });
-  }
-
-  pi.on("agent_end", async (event, ctx: ExtensionContext): Promise<void> => {
-    // OMP may resume background work without another session_stop. Subagents
-    // skip session_stop entirely, so use their terminal agent_end directly.
-    if ("willContinue" in event && event.willContinue === true) return;
-    const candidate = stoppedSessionId;
-    stoppedSessionId = undefined;
-    if (hostKind === "omp" && !candidate && !isOmpSubagent(ctx)) return;
-
-    // An error may still be retried. Only a normal assistant stop can
-    // substitute for an idle signal on hosts that still report busy here.
-    const last = event.messages?.at(-1);
-    await dispatchSessionIdle(ctx, candidate, last?.role === "assistant" && last.stopReason === "stop");
-  });
-
-  // ---- session creation/deletion lifecycle ----
   installSessionLifecycleHandlers(pi, {
     getRuntimeFor,
     rememberContext,
-    pendingIdle,
+    capabilities,
     logger,
     reportDispatchFailure,
   }, hostKind);
