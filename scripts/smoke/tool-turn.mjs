@@ -24,6 +24,10 @@ writeFileSync(path.join(cwd, edited), "initial\n")
 const record = { bash: `printf '%s\\n' "$(cat)" >> events.ndjson` }
 const hooks = [
   ...["session.created", "session.idle", "session.deleted", "tool.before.*", "tool.after.*"].map(event => ({ event, actions: [record] })),
+  ...["main", "child"].map(scope => ({
+    event: "session.idle", scope,
+    actions: [{ bash: `printf '%s\\t%s\\t%s\\t%s\\n' ${scope} "$PI_SESSION_FILE" "$PI_PROVIDER" "$PI_MODEL" >> sessions.tsv` }],
+  })),
   { event: "user.prompt.submit", actions: [{ bash: "echo same-turn-context" }] },
   { event: "tool.before.write", action: "modify", actions: [{ bash: `echo '{"tool_args":{"path":"${target}"}}'` }] },
   { event: "tool.before.bash", action: "stop", actions: [{ bash: "if grep -q 'touch blocked'; then echo blocked-by-hook >&2; exit 2; fi" }] },
@@ -74,10 +78,12 @@ const smoke = {
   baseUrl: `http://127.0.0.1:${server.address().port}/v1`, api: "openai-completions", apiKey: "smoke-key",
   models: [{ id: "smoke-model", name: "Smoke Model", input: ["text"], reasoning: false, contextWindow: 128000, maxTokens: 4000 }],
 }
-writeFileSync(models, JSON.stringify({ providers: { smoke } }), { flag: "wx" })
-try {
+async function runTurn(...sessionArgs) {
   const args = isPi ? ["--provider", "smoke", "--model", "smoke-model"] : ["--no-title", "--no-lsp", "--model", "smoke/smoke-model"]
-  const run = promisify(execFile)(host, ["--offline", "--no-session", "--no-context-files", "--tools", "write,read,bash,edit,grep", ...args, "-p", "Check hook behavior"], {
+  const run = promisify(execFile)(host, [
+    "--offline", "--session-dir", path.join(root, "tool-sessions"), ...sessionArgs, "--no-context-files",
+    "--tools", "write,read,bash,edit,grep", ...args, "-p", "Check hook behavior",
+  ], {
     cwd, timeout: 60000,
     env: {
       PATH: process.env.PATH, HOME: process.env.HOME, USERPROFILE: process.env.HOME, TMPDIR: process.env.TMPDIR,
@@ -88,23 +94,43 @@ try {
   // Both CLIs read piped input until EOF before starting a turn.
   run.child.stdin.end()
   await run
+}
+
+const sessions = () => readFileSync(path.join(cwd, "sessions.tsv"), "utf8").trim().split("\n").map(line => line.split("\t"))
+writeFileSync(models, JSON.stringify({ providers: { smoke } }), { flag: "wx" })
+let rows
+try {
+  await runTurn()
+  assert.ok(requests.length > calls.length, `Only ${requests.length} model requests`)
+  assert.ok(requests[0].includes("same-turn-context"), "prompt context missing")
+  assert.ok(requests[2].includes("blocked-by-hook"), "bash guard did not block")
+  assert.ok(requests[3].includes("Blocked by user via confirm action"), "headless confirmation did not deny")
+  assert.ok(requests.at(-1).includes("follow-up-marker"), "tool follow-up missing")
+  rows = readFileSync(path.join(cwd, "events.ndjson"), "utf8").trim().split("\n").map(JSON.parse)
+
+  // The model returns only text on subsequent turns. Reopen the fork in a
+  // fresh process so the child check cannot rely on cached parent state.
+  const parent = sessions()[0][1]
+  await runTurn("--fork", parent)
+  const fork = sessions()[1][1]
+  assert.notEqual(fork, parent)
+  await runTurn("--session", fork)
+  assert.deepEqual(sessions(), [
+    ["main", parent, "smoke", "smoke-model"],
+    ["child", fork, "smoke", "smoke-model"],
+    ["child", fork, "smoke", "smoke-model"],
+  ])
 } finally {
   server.closeAllConnections()
   server.close()
   unlinkSync(models)
 }
 
-assert.ok(requests.length > calls.length, `Only ${requests.length} model requests`)
-assert.ok(requests[0].includes("same-turn-context"), "prompt context missing")
-assert.ok(requests[2].includes("blocked-by-hook"), "bash guard did not block")
-assert.ok(requests[3].includes("Blocked by user via confirm action"), "headless confirmation did not deny")
-assert.ok(requests.at(-1).includes("follow-up-marker"), "tool follow-up missing")
 for (const name of ["requested.ts", "blocked", "wrong-scope", "@types/missing.ts"]) assert.ok(!existsSync(path.join(cwd, name)), name)
 assert.ok(existsSync(path.join(cwd, "async-ran")), "async hook did not run")
 assert.ok(existsSync(path.join(cwd, "@types/shell.ts")), "allowed bash did not run")
 assert.equal(readFileSync(path.join(cwd, target), "utf8"), "written\n")
 assert.equal(readFileSync(path.join(cwd, edited), "utf8"), "edited\n")
-const rows = readFileSync(path.join(cwd, "events.ndjson"), "utf8").trim().split("\n").map(JSON.parse)
 const events = name => rows.filter(row => row.event === name)
 const files = row => (row.files ?? []).map(file => path.isAbsolute(file) ? path.relative(row.cwd, file) : file)
 assert.equal(new Set(rows.map(row => row.session_id)).size, 1)
@@ -115,4 +141,4 @@ assert.deepEqual(events("tool.after.*").map(row => row.tool_name), ["write", "re
 const changed = [target, "@types/shell.ts", edited]
 assert.deepEqual(events("file.changed").flatMap(files), changed)
 assert.deepEqual(events("session.idle").map(files), [changed])
-console.log(`${host} tool turn: ${rows.map(row => row.event).join(" -> ")}; prompt, rewrite, block, follow-up, async and paths verified`)
+console.log(`${host} tool turn: ${rows.map(row => row.event).join(" -> ")}; prompt, rewrite, block, follow-up, async, paths, fork and resume verified`)
