@@ -42,6 +42,8 @@ export const HOST_TOOL_NAMES: Readonly<Record<UnsupportedDiagnosticsHost, readon
     "manage_skill", "yield", "goal", "think", "video_read",
     // OMP can expose these directly when the Bash command transport is off.
     "resolve", "reject", "propose", "report_issue",
+    // The SDK registers media and autoresearch tools separately from the factory list.
+    "generate_image", "tts", "init_experiment", "run_experiment", "log_experiment", "update_notes",
   ],
 }
 

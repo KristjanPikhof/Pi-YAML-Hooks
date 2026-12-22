@@ -15,7 +15,10 @@ interface Case {
 const cases: Case[] = [
   ...[
     { host: "Pi", policy: piHookPolicy, names: ["codemode", "tool_search", "list_mcp_resources", "list_mcp_resource_templates", "read_mcp_resource"], foreign: "gitlab" },
-    { host: "OMP", policy: ompHookPolicy, names: ["wait", "gitlab", "video_read", "hub", "resolve", "reject", "propose", "report_issue"], foreign: "codemode" },
+    { host: "OMP", policy: ompHookPolicy, names: [
+      "wait", "gitlab", "video_read", "hub", "resolve", "reject", "propose", "report_issue", "generate_image", "tts",
+      "init_experiment", "run_experiment", "log_experiment", "update_notes",
+    ], foreign: "codemode" },
   ].map(({ host, policy, names, foreign }): Case => ({
     name: `${host} recognizes its own tools and still flags tools specific to the other host`,
     policy,
