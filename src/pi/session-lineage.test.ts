@@ -39,6 +39,32 @@ function writeSessionFile(filePath: string, header: SessionHeader, extraLines: s
 
 const cases: Case[] = [
   {
+    name: "OMP follows a title-prefixed session file to a parent UUID; Pi expects a session header first",
+    run: () => withTmpDir(dir => {
+      const file = path.join(dir, "parent.jsonl")
+      const root = "00000000-0000-7000-8000-000000000001"
+      const parent = { type: "session", id: "parent", parentSession: root }
+      writeFileSync(file, `{"type":"title","title":"Example"}\n${JSON.stringify(parent)}\n`)
+      const manager = (id: string) => ({ getHeader: () => ({ id, parentSession: file }) })
+      const omp = getRootSessionId("omp-child", manager("omp-child") as never, "omp")
+      const pi = getRootSessionId("pi-child", manager("pi-child") as never, "pi")
+      return omp === root && pi === "pi-child" ? { ok: true } : { ok: false, detail: JSON.stringify({ omp, pi }) }
+    }),
+  },
+  {
+    name: "OMP moving a session to a new file preserves main and child scopes",
+    run: async () => {
+      resetSessionLineageCacheForTests()
+      const parent = "00000000-0000-7000-8000-000000000002"
+      for (const [id, forkTrigger, expected] of [["moved-main", undefined, "moved-main"], ["moved-child", "fork", parent]] as const) {
+        const manager = { getHeader: () => ({ id, parentSession: parent, continuationOf: parent, forkTrigger }) }
+        const actual = getRootSessionId(id, manager as never, "omp")
+        if (actual !== expected) return { ok: false, detail: `${id}: ${actual}` }
+      }
+      return { ok: true }
+    },
+  },
+  {
     name: "returns input id when sessionManager is undefined",
     run: async () => {
       resetSessionLineageCacheForTests()

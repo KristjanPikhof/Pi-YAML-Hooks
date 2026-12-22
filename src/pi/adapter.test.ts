@@ -953,6 +953,26 @@ const cases: Case[] = [
       }),
   },
   {
+    name: "OMP fork with a parent UUID runs only child hooks, even for a late result",
+    run: () => withIsolatedProject(true, async projectDir => {
+      writeProjectHooks(projectDir, `hooks:
+  - { event: tool.before.read, scope: main, actions: [{ notify: main-before }] }
+  - { event: tool.before.read, scope: child, actions: [{ notify: child-before }] }
+  - { event: tool.after.read, scope: main, actions: [{ notify: main-after }] }
+  - { event: tool.after.read, scope: child, actions: [{ notify: child-after }] }
+`)
+      const harness = new FakePiHarness(projectDir, "omp-fork", "omp")
+      harness.parentSession = "00000000-0000-7000-8000-000000000003"
+      harness.register()
+      await harness.toolCall("read", "fork-read", { path: "test.ts" })
+      harness.replaceSession("another-session")
+      await harness.sessionSwitch("resume")
+      await harness.toolResult("read", "fork-read", { path: "test.ts" })
+      const actual = harness.notifications.join(",")
+      return actual === "child-before,child-after" ? { ok: true } : { ok: false, detail: actual }
+    }),
+  },
+  {
     name: "late child tool_result keeps source lineage after the manager switches",
     run: async () =>
       await withIsolatedProject(true, async (projectDir) => {

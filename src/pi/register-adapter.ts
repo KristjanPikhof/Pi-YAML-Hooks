@@ -129,7 +129,7 @@ export function registerAdapter(
     // arrive after a session switch, when the replacement manager can no
     // longer reveal the source session's parent chain; the lineage cache
     // preserves scope:main|child routing for that late result.
-    getRootSessionId(sessionId, ctx.sessionManager);
+    getRootSessionId(sessionId, ctx.sessionManager, hostKind);
 
     const runtime = getRuntimeFor(ctx.cwd);
     rememberToolCallSession(callIdsToSessionIds, event.toolCallId, sessionId, sessionMetadata);

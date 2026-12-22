@@ -84,7 +84,7 @@ export function createHostAdapter(
           `action: stop on tool.after.* or session.idle is a no-op on PI.`,
       );
     },
-    getRootSessionId: (sessionId: string): string => getRootSessionId(sessionId, getSessionManager()),
+    getRootSessionId: (sessionId: string): string => getRootSessionId(sessionId, getSessionManager(), hostKind),
     runBash: (request: BashExecutionRequest): Promise<BashHookResult> =>
       executeBashHook({ ...request, projectDir: request.projectDir || projectDir }),
     sendPrompt: (sessionId: string, text: string): HostDeliveryResult => {
