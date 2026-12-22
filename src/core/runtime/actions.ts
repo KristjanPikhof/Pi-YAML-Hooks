@@ -149,18 +149,12 @@ const handleTool: ActionHandler = async ({
     return { blocked: false }
   }
 
+  const fields = { cwd: projectDir, event, sessionId: sessionID, hookId, hookSource: sourceFilePath, action: actionType }
   try {
     // An async cleanup can run after the same session has been reopened.
     const targetSessionID = event === "session.deleted" ? undefined : await resolveActionSessionID(state, host, sessionID, runIn)
     if (!targetSessionID) {
-      logger.warn("action_result", "Tool action skipped because target session is unavailable.", {
-        cwd: projectDir,
-        event,
-        sessionId: sessionID,
-        hookId,
-        hookSource: sourceFilePath,
-        action: actionType,
-      })
+      logger.warn("action_result", "Tool action skipped because target session is unavailable.", fields)
       return { blocked: false }
     }
 
@@ -174,50 +168,26 @@ const handleTool: ActionHandler = async ({
       return normalizeHostDeliveryResult(result)
     })
     if (!delivery) return { blocked: false }
+    const toolFields = { ...fields, toolName: action.tool.name }
     if (delivery.status === "pending") {
-      logger.debug("action_result", "Follow-up prompt delivery is pending.", {
-        cwd: projectDir, event, sessionId: sessionID, hookId, hookSource: sourceFilePath, action: actionType, toolName: action.tool.name,
-      })
+      logger.debug("action_result", "Follow-up prompt delivery is pending.", toolFields)
       return { blocked: false }
     }
-    const deliveryDetails = {
+    const details = {
       targetSessionID,
       prompt: logger.enabled ? prefix + JSON.stringify(args, redactSensitiveField) : undefined,
       args,
       ...(delivery.reason ? { reason: delivery.reason } : {}),
-      ...(delivery.details ? delivery.details : {}),
+      ...delivery.details,
     }
     if (delivery.status === "degraded") {
-      logger.warn("action_result", "Tool action degraded before the follow-up prompt was accepted.", {
-        cwd: projectDir,
-        event,
-        sessionId: sessionID,
-        hookId,
-        hookSource: sourceFilePath,
-        action: actionType,
-        toolName: action.tool.name,
-        details: deliveryDetails,
-      })
+      logger.warn("action_result", "Tool action degraded before the follow-up prompt was accepted.", { ...toolFields, details })
     } else {
-      logger.info("action_result", "Tool action queued a follow-up prompt.", {
-        cwd: projectDir,
-        event,
-        sessionId: sessionID,
-        hookId,
-        hookSource: sourceFilePath,
-        action: actionType,
-        toolName: action.tool.name,
-        details: deliveryDetails,
-      })
+      logger.info("action_result", "Tool action queued a follow-up prompt.", { ...toolFields, details })
     }
   } catch (error) {
     logger.error("action_result", "Tool action failed.", {
-      cwd: projectDir,
-      event,
-      sessionId: sessionID,
-      hookId,
-      hookSource: sourceFilePath,
-      action: actionType,
+      ...fields,
       details: { error: error instanceof Error ? error.message : String(error) },
     })
     logHookFailure(event, sourceFilePath, error)
