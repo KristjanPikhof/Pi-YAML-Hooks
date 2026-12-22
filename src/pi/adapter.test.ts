@@ -376,7 +376,7 @@ const cases: Case[] = [
   ...(["pi", "omp"] as const).map(host => ({
     name: `${host} routes wildcard and named hooks for every suggested tool, custom tools and patch aliases`,
     run: () => withIsolatedProject(true, async projectDir => {
-      const names = [...HOST_TOOL_NAMES[host], "custom.tool", "multiedit", "patch", "apply_patch", ...(host === "omp" ? ["hub", "resolve"] : [])]
+      const names = [...HOST_TOOL_NAMES[host], "custom.tool", "multiedit", "patch", "apply_patch", ...(host === "omp" ? ["hub"] : [])]
       const hooks = ["before", "after"].flatMap(phase => ["*", ...names].map(name => {
         const event = `tool.${phase}.${name}`
         return { event, actions: [{ notify: event }] }
@@ -1011,6 +1011,63 @@ const cases: Case[] = [
             }
       }),
   },
+  {
+    name: "OMP reports applied AST files on the tool that applied them, including partial Bash resolutions",
+    run: () => withIsolatedProject(true, async projectDir => {
+      const events = ["file.changed", "tool.after.ast_edit", "tool.after.resolve", "tool.after.bash", "session.idle"]
+      writeProjectHooks(projectDir, JSON.stringify({ hooks: events.map(event => ({
+        event, actions: [{ bash: `printf '%s\\n' "$(cat)" >> results.ndjson` }],
+      })) }))
+      const harness = new FakePiHarness(projectDir, "s", "omp")
+      harness.register()
+      await harness.agentStart()
+      const applied = { applied: true, totalReplacements: 2, files: ["a.ts", "b.ts", "a.ts", "", 42, "xd://internal", "bad\0path"] }
+      const resolution = { action: "apply", sourceToolName: "ast_edit", sourceResultDetails: applied }
+      const command = { tool: "resolve", mode: "execute", exitCode: 1, inner: resolution }
+      await harness.toolResult("ast_edit", "preview", { paths: ["*.ts"] }, { ...applied, applied: false })
+      await harness.toolResult("resolve", "reject", {}, { ...resolution, action: "discard" })
+      await harness.toolResult("resolve", "other", {}, { ...resolution, sourceToolName: "other" })
+      await harness.toolResult("ast_edit", "stale", {}, { ...applied, totalReplacements: 0 })
+      await harness.toolResult("bash", "help", {}, { toolCommands: [null, { ...command, mode: "help" }] })
+      await harness.emit("tool_result", { toolName: "bash", toolCallId: "partial", isError: true,
+        input: { command: "touch c.ts; resolve 'apply'" }, details: { toolCommands: [command] } })
+      await harness.toolResult("ast_edit", "direct", {}, { ...applied, files: ["d.ts"] })
+      await harness.toolResult("resolve", "resolve", {}, { ...resolution, sourceResultDetails: { ...applied, files: ["e.ts"] } })
+      await harness.sessionStop()
+      await harness.agentEnd()
+      const rows = readFileSync(path.join(projectDir, "results.ndjson"), "utf8").trim().split("\n").map(line => JSON.parse(line))
+      assert.deepEqual(rows.map(row => [row.event, row.tool_name, row.files]), [
+        ["tool.after.ast_edit", "ast_edit", undefined], ["tool.after.resolve", "resolve", undefined],
+        ["tool.after.resolve", "resolve", undefined], ["tool.after.ast_edit", "ast_edit", undefined],
+        ["tool.after.bash", "bash", undefined],
+        ["file.changed", "bash", ["c.ts", "a.ts", "b.ts"]], ["tool.after.bash", "bash", ["c.ts", "a.ts", "b.ts"]],
+        ["file.changed", "ast_edit", ["d.ts"]], ["tool.after.ast_edit", "ast_edit", ["d.ts"]],
+        ["file.changed", "resolve", ["e.ts"]], ["tool.after.resolve", "resolve", ["e.ts"]],
+        ["session.idle", undefined, ["c.ts", "a.ts", "b.ts", "d.ts", "e.ts"]],
+      ])
+      assert.deepEqual(rows[5].changes, [{ operation: "create", path: "c.ts" }, { operation: "modify", path: "a.ts" }, { operation: "modify", path: "b.ts" }])
+      return { ok: true }
+    }),
+  },
+  ...(["pi", "omp"] as const).map(host => ({
+    name: `${host} failed custom mutation tools still emit after-hooks but no inferred changes`,
+    run: () => withIsolatedProject(true, async projectDir => {
+      writeProjectHooks(projectDir, `hooks:
+  - { event: file.changed, actions: [{ notify: changed }] }
+  - { event: tool.after.*, actions: [{ notify: after }] }
+  - { event: tool.after.*, conditions: [{ matchesAnyPath: "**/*.ts" }], actions: [{ notify: path }] }`)
+      const harness = new FakePiHarness(projectDir, "s", host)
+      harness.register()
+      for (const toolName of ["multiedit", "patch", "apply_patch"]) {
+        const input = { patchText: "*** Begin Patch\n*** Add File: src/a.ts\n*** End Patch", edits: [{ path: "src/b.ts" }] }
+        await harness.toolCall(toolName, toolName, input)
+        await harness.emit("tool_result", { toolName, toolCallId: toolName, input, isError: true })
+        await harness.toolResult(toolName, `ok-${toolName}`, input)
+      }
+      assert.deepEqual(harness.notifications, Array(3).fill(["after", "changed", "after", "path"]).flat())
+      return { ok: true }
+    }),
+  })),
   {
     name: "OMP edit result details drive hashline and apply_patch file.changed paths",
     run: async () =>

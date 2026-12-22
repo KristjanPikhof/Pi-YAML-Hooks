@@ -58,6 +58,8 @@ export interface ToolExecuteAfterInput {
   readonly sessionID?: string
   readonly callID: string
   readonly args?: Record<string, unknown>
+  /** Explicit host results take priority over inference, including an empty set. */
+  readonly changes?: readonly FileChange[]
   readonly sessionMetadata?: BashSessionMetadata
 }
 
@@ -476,7 +478,7 @@ export function createHooksRuntime(host: HostAdapter, options: CreateHooksRuntim
 
       const pending = state.consumePendingToolCall(eventInput.callID)
       const toolArgs = resolveToolArgs(eventInput.args, pending?.toolArgs)
-      const changes = getToolFileChanges(eventInput.tool, toolArgs)
+      const changes = eventInput.changes ?? getToolFileChanges(eventInput.tool, toolArgs)
       const files = changes.length > 0 ? getChangedPaths(changes) : undefined
 
       logger.debug("dispatch_start", "Dispatching post-tool hooks.", {

@@ -4,7 +4,8 @@ import { fileURLToPath } from "node:url";
 import type { ToolCallEvent, ToolResultEvent } from "@earendil-works/pi-coding-agent";
 import type { BashSessionMetadata } from "../core/bash-types.js";
 import type { HookHostKind } from "../core/host-profile.js";
-import { getDirectMutationPath } from "../core/tool-paths.js";
+import { getDirectMutationPath, getToolFileChanges } from "../core/tool-paths.js";
+import type { FileChange } from "../core/types.js";
 
 import type {
   ToolExecuteAfterInput,
@@ -64,11 +65,14 @@ export function mapToolResultToAfterInput(
   sessionMetadata?: BashSessionMetadata,
   hostKind: HookHostKind = "pi",
 ): ToolExecuteAfterInput {
+  const args = normalizeToolResultArgs(event, hostKind);
+  const changes = reportedChanges(event, hostKind, args);
   return {
     tool: event.toolName,
     sessionID: sessionId,
     callID: event.toolCallId,
-    args: normalizeToolResultArgs(event, hostKind),
+    args,
+    ...(changes ? { changes } : {}),
     ...(sessionMetadata ? { sessionMetadata } : {}),
   };
 }
@@ -100,6 +104,53 @@ type WriteToolResult = ToolResultEvent & {
 };
 
 const URI_LIKE_PATH_RE = /^[A-Za-z][A-Za-z0-9+.-]*:\/\//;
+
+function reportedChanges(event: ToolResultEvent, host: HookHostKind, args: Record<string, unknown>): FileChange[] | undefined {
+  const { toolName, details, isError } = event;
+  if (toolName === "patch" || toolName === "apply_patch" || toolName === "multiedit") {
+    if (isRecord(details) && Array.isArray(details.perFileResults)) {
+      return getToolFileChanges("multiedit", { edits: successfulEdits(details.perFileResults) });
+    }
+    return isError === true ? [] : undefined;
+  }
+  if (host !== "omp") return undefined;
+
+  // A staged AST edit reports its actual files on resolve, sometimes nested
+  // in Bash. A stale preview may partially apply and still return an error.
+  const files = new Set<string>();
+  function collect(tool: unknown, result: unknown): void {
+    if (!isRecord(result)) return;
+    if (tool === "resolve" && result.action === "apply" && result.sourceToolName === "ast_edit") {
+      collect("ast_edit", result.sourceResultDetails);
+    }
+    if (tool !== "ast_edit" || result.applied !== true || result.totalReplacements === 0 || !Array.isArray(result.files)) return;
+    for (const file of result.files) {
+      if (typeof file === "string" && file.trim() && !file.includes("\0") && !URI_LIKE_PATH_RE.test(file)) files.add(file);
+    }
+  }
+  if (toolName === "bash" && isRecord(details) && Array.isArray(details.toolCommands)) {
+    for (const command of details.toolCommands) {
+      if (isRecord(command) && command.mode === "execute") collect(command.tool, command.inner);
+    }
+  } else {
+    collect(toolName, details);
+  }
+  if (!files.size) return undefined;
+  const changes = getToolFileChanges(toolName, args);
+  for (const path of files) changes.push({ operation: "modify", path });
+  return changes;
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+function successfulEdits(results: unknown[]): Record<string, unknown>[] {
+  return results.filter(isRecord)
+    .filter(entry => entry.isError !== true)
+    .map(normalizeOmpEditDetail)
+    .filter((entry): entry is Record<string, unknown> => entry !== undefined);
+}
 
 function normalizePiPath(args: Record<string, unknown>, path: string): Record<string, unknown> {
   if (path.startsWith("file://")) {
@@ -147,12 +198,7 @@ function normalizeToolResultArgs(event: ToolResultEvent, hostKind: HookHostKind)
   const details = edit.details ?? {};
 
   if (Array.isArray(details.perFileResults)) {
-    const edits = details.perFileResults
-      .filter((entry): entry is OmpEditResultDetail => entry !== null && typeof entry === "object")
-      .filter((entry) => entry.isError !== true)
-      .map(normalizeOmpEditDetail)
-      .filter((entry): entry is Record<string, unknown> => entry !== undefined);
-    return withAuthoritativeMutationArgs(args, { edits });
+    return withAuthoritativeMutationArgs(args, { edits: successfulEdits(details.perFileResults) });
   }
 
   const hasAppliedEvidence =

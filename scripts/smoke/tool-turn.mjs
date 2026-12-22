@@ -21,6 +21,11 @@ const edited = lifecycleOnly ? "sample.txt" : "@types/space test.ts"
 mkdirSync(config, { recursive: true })
 mkdirSync(path.join(cwd, "@types"))
 writeFileSync(path.join(cwd, edited), "initial\n")
+const astFiles = isPi ? [] : ["src/a.ts", "src/b.ts"]
+if (!isPi) {
+  mkdirSync(path.join(cwd, "src"))
+  for (const file of astFiles) writeFileSync(path.join(cwd, file), "beforeCall(42);\n")
+}
 
 const record = { bash: `printf '%s\\n' "$(cat)" >> events.ndjson` }
 const lifecycle = [
@@ -35,12 +40,14 @@ const lifecycle = [
 ]
 const hooks = lifecycleOnly ? lifecycle : [
   ...lifecycle,
-  { event: "tool.before.write", action: "modify", actions: [{ bash: `echo '{"tool_args":{"path":"${target}"}}'` }] },
+  { event: "tool.before.*", action: "modify", actions: [{ bash: `if grep -q 'redirect.ts'; then echo '{"tool_args":{"path":"protected.ts"}}'; fi` }] },
+  { event: "tool.before.write", actions: [{ bash: "if grep -q 'protected.ts'; then echo protected-by-hook >&2; exit 2; fi" }] },
+  { event: "tool.before.write", action: "modify", actions: [{ bash: `if grep -q 'requested.ts'; then echo '{"tool_args":{"path":"${target}"}}'; fi` }] },
   { event: "tool.before.bash", action: "stop", actions: [{ bash: "if grep -q 'touch blocked'; then echo blocked-by-hook >&2; exit 2; fi" }] },
   { event: "tool.before.grep", actions: [{ confirm: { message: "Allow search?" } }] },
   { event: "tool.after.read", actions: [{ tool: { name: "read", args: { path: "follow-up-marker" } } }] },
   { event: "tool.after.write", async: true, actions: [{ bash: "touch async-ran" }] },
-  { event: "file.changed", scope: "main", conditions: ["matchesCodeFiles", { matchesAnyPath: "@types/**" }, { matchesAllPaths: "**/*.ts" }], actions: [record] },
+  { event: "file.changed", scope: "main", conditions: ["matchesCodeFiles", { matchesAnyPath: ["@types/**", "src/**"] }, { matchesAllPaths: "**/*.ts" }], actions: [record] },
   { event: "file.changed", scope: "child", actions: [{ bash: "touch wrong-scope" }] },
 ]
 writeFileSync(path.join(config, "hooks.yaml"), JSON.stringify({ hooks }))
@@ -57,6 +64,11 @@ const calls = lifecycleOnly ? [["read", { path: edited }]] : [
   ["bash", { command: "touch @types/shell.ts" }],
   ["edit", edit(isPi ? "@types/space　test.ts" : edited)],
   ["edit", edit("@types/missing.ts")],
+  ["write", { path: "redirect.ts", content: "must be blocked" }],
+  ...isPi ? [] : [
+    ["ast_edit", { ops: [{ pat: "beforeCall($A)", out: "afterCall($A)" }], paths: ["src/*.ts"] }],
+    ["bash", { command: 'resolve "Apply the fixture rewrite."' }],
+  ],
 ]
 const requests = []
 let testingTask = false
@@ -100,7 +112,7 @@ async function runTurn(...sessionArgs) {
   const args = isPi ? ["--provider", "smoke", "--model", "smoke-model"] : ["--no-title", "--no-lsp", "--model", "smoke/smoke-model"]
   const run = promisify(execFile)(host, [
     "--offline", "--session-dir", path.join(root, "tool-sessions"), ...sessionArgs, "--no-context-files",
-    "--tools", testingTask ? "read,task" : "write,read,bash,edit,grep", ...args, "-p", "Check hook behavior",
+    "--tools", testingTask ? "read,task" : [...new Set(calls.map(([name]) => name))].join(","), ...args, "-p", "Check hook behavior",
   ], {
     cwd, timeout: 60000,
     env: {
@@ -130,6 +142,7 @@ try {
   } else {
     assert.ok(requests[2].includes("blocked-by-hook"), "bash guard did not block")
     assert.ok(requests[3].includes("Blocked by user via confirm action"), "headless confirmation did not deny")
+    assert.ok(requests[8].includes("protected-by-hook"), "guard missed a rewritten destination")
     assert.ok(requests.at(-1).includes("follow-up-marker"), "tool follow-up missing")
   }
 
@@ -171,7 +184,7 @@ if (lifecycleOnly) {
   console.log(`${host} lifecycle: ${rows.map(row => row.event).join(" -> ")}; prompt, fork and resume verified`)
   process.exit(0)
 }
-for (const name of ["requested.ts", "blocked", "wrong-scope", "@types/missing.ts"]) assert.ok(!existsSync(path.join(cwd, name)), name)
+for (const name of ["requested.ts", "redirect.ts", "protected.ts", "blocked", "wrong-scope", "@types/missing.ts"]) assert.ok(!existsSync(path.join(cwd, name)), name)
 assert.ok(existsSync(path.join(cwd, "async-ran")), "async hook did not run")
 assert.ok(existsSync(path.join(cwd, "@types/shell.ts")), "allowed bash did not run")
 assert.equal(readFileSync(path.join(cwd, target), "utf8"), "written\n")
@@ -182,8 +195,14 @@ assert.equal(new Set(rows.map(row => row.session_id)).size, 1)
 assert.equal(rows[0].event, "session.created")
 assert.equal(rows.at(-1).event, "session.deleted")
 assert.deepEqual(events("tool.before.*").map(row => row.tool_name), calls.map(([name]) => name))
-assert.deepEqual(events("tool.after.*").map(row => row.tool_name), ["write", "read", "bash", "edit", "edit"])
-const changed = [target, "@types/shell.ts", edited]
+assert.deepEqual(events("tool.after.*").map(row => row.tool_name), ["write", "read", "bash", "edit", "edit", ...isPi ? [] : ["ast_edit", "bash"]])
+const changed = [target, "@types/shell.ts", edited, ...astFiles]
+if (!isPi) {
+  for (const file of astFiles) assert.equal(readFileSync(path.join(cwd, file), "utf8"), "afterCall(42);\n")
+  const applied = events("file.changed").at(-1)
+  assert.equal(applied.tool_name, "bash")
+  assert.deepEqual(files(applied), astFiles)
+}
 assert.deepEqual(events("file.changed").flatMap(files), changed)
 assert.deepEqual(events("session.idle").map(files), [changed])
 console.log(`${host} tool turn: ${rows.map(row => row.event).join(" -> ")}; prompt, rewrite, block, follow-up, async, paths, fork and resume verified`)
