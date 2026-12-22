@@ -1,3 +1,4 @@
+import assert from "node:assert/strict"
 import { enqueueAsyncHook, type AsyncQueueState } from "./runtime/async-queue.js"
 import { loadDiscoveredHooks, parseHooksFile } from "./load-hooks.js"
 import { createHooksRuntime } from "./runtime.js"
@@ -50,6 +51,78 @@ function createFakeHost(): HostAdapter {
 }
 
 const cases: Case[] = [
+  {
+    name: "overlapping prompts each await their own hooks and receive their own context",
+    run: async () => {
+      const event = "user.prompt.submit"
+      const config = (bash: string) => parseHooksFile("hooks.yaml", JSON.stringify({ hooks: [{ event, actions: [{ bash }] }] })).hooks
+      const hooks = config("old")
+      const seen: string[] = []
+      const runtime = createHooksRuntime(createFakeHost(), {
+        directory: "/repo", hooks,
+        executeBash: async request => {
+          seen.push(`start ${request.command}`)
+          await new Promise(resolve => setImmediate(resolve))
+          seen.push(`finish ${request.command}`)
+          return { ...successfulBash(request), stdout: `${request.command}:${request.context.prompt}` }
+        },
+      })
+      const submit = (prompt: string) => runtime[event]({ sessionID: "s", prompt })
+      const first = submit("one")
+      hooks.set(event, config("new").get(event)!)
+      assert.deepEqual(await Promise.all([first, submit("two")]), [
+        { additionalContext: ["old:one"] }, { additionalContext: ["new:two"] },
+      ])
+      assert.deepEqual(seen, ["start old", "finish old", "start new", "finish new"])
+      return { ok: true }
+    },
+  },
+  {
+    name: "overlapping writes await file.changed before wildcard and named after-hooks for each call",
+    run: async () => {
+      const events = ["file.changed", "tool.after.*", "tool.after.write"]
+      const seen: string[] = []
+      const runtime = createHooksRuntime(createFakeHost(), {
+        directory: "/repo",
+        hooks: parseHooksFile("hooks.yaml", JSON.stringify({ hooks: events.map(event => ({ event, actions: [{ bash: "record" }] })) })).hooks,
+        executeBash: async request => {
+          await new Promise(resolve => setImmediate(resolve))
+          seen.push(`${request.context.files?.[0]}:${request.context.event}`)
+          return successfulBash(request)
+        },
+      })
+      await Promise.all(["a", "b"].map(async path => {
+        await runtime["tool.execute.after"]({ tool: "write", sessionID: "s", callID: path, args: { path } })
+        assert.deepEqual(seen.filter(row => row.startsWith(`${path}:`)), events.map(event => `${path}:${event}`))
+      }))
+      return { ok: true }
+    },
+  },
+  {
+    name: "synchronous tool follow-ups can re-enter their event without deadlocking or repeating the prompt",
+    run: async () => {
+      let prompts = 0
+      const seen: string[] = []
+      const after = (path: string) => runtime["tool.execute.after"]({ tool: "read", callID: path, sessionID: "s", args: { path } })
+      const runtime = createHooksRuntime({ ...createFakeHost(), sendPrompt: async () => {
+        prompts++
+        if (prompts === 1) await after("nested")
+      } }, {
+        directory: "/repo",
+        hooks: parseHooksFile("hooks.yaml", `hooks:
+  - event: tool.after.read
+    actions: [{ tool: { name: read } }, { bash: record }]`).hooks,
+        executeBash: async request => {
+          seen.push(String(request.context.tool_args?.path))
+          return successfulBash(request)
+        },
+      })
+      await Promise.race([after("outer"), sleep(500)])
+      assert.equal(prompts, 1)
+      assert.deepEqual(seen, ["nested", "outer"])
+      return { ok: true }
+    },
+  },
   {
     name: "file.changed and tool.after receive the same event metadata",
     run: async () => {

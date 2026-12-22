@@ -15,7 +15,6 @@ import {
   dispatchHooks,
   dispatchToolHooks,
   summarizeChanges,
-  type DispatchState,
 } from "./runtime/dispatch.js"
 import {
   createGlobMatcherCache,
@@ -228,7 +227,7 @@ export function createHooksRuntime(host: HostAdapter, options: CreateHooksRuntim
     options.synchronousBashBudgetMs === undefined
       ? undefined
       : { deadline: now() + options.synchronousBashBudgetMs, now }
-  const dispatchStates = new Map<string, DispatchState>()
+  const dispatchStates = new Map<string, Promise<HookExecutionResult>>()
   const asyncQueues = new Map<string, AsyncQueueState>()
   const actionRecursionGuards = new AsyncLocalStorage<Set<string>>()
   // Per-runtime dedup set for the async + action: stop one-shot warning so

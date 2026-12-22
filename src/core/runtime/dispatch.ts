@@ -1,14 +1,4 @@
-/**
- * Dispatch layer extracted from runtime.ts.
- *
- * Owns the hook bucket lookup, alias-deduped tool dispatch (P1-14),
- * single-flight + queueing per `(event, sessionID)` (P1-13, P2 #23), and
- * the `executeHook` -> `executeAction` invocation chain. Behaviour is
- * preserved verbatim from the pre-split implementation. The runtime
- * passes its mutable state (dispatchStates, asyncQueues,
- * actionRecursionGuards, the bound glob matcher) and a host adapter into
- * the entry points.
- */
+/** Dispatch matching hooks in order, serializing each event per session. */
 
 import type { AsyncLocalStorage } from "node:async_hooks"
 
@@ -47,23 +37,7 @@ import type {
 
 type ExecuteBashHook = (request: BashExecutionRequest) => Promise<BashHookResult>
 
-export interface DispatchState {
-  active: boolean
-  pending: DispatchRequest[]
-}
-
-export interface DispatchRequest {
-  readonly context: RuntimeActionContext
-  readonly options: { canBlock?: boolean }
-  readonly resolve?: (result: HookExecutionResult) => void
-  readonly reject?: (error: unknown) => void
-  // P1-13 fix: capture the AsyncLocalStorage store at park time so the
-  // queued execution re-enters the *enqueueing* dispatch's recursion-guard
-  // frame on drain. Without this, drained requests run under whatever the
-  // initial-dispatch's frame happens to be (often a fresh, empty Set), and
-  // the per-action dedup keys leak across unrelated dispatch chains.
-  readonly recursionGuardStore?: Set<string>
-}
+type DispatchQueue = Map<string, Promise<HookExecutionResult>>
 
 export async function dispatchToolHooks(
   hooks: HookMap,
@@ -71,7 +45,7 @@ export async function dispatchToolHooks(
   host: HostAdapter,
   projectDir: string,
   runBashHook: ExecuteBashHook,
-  dispatchStates: Map<string, DispatchState>,
+  dispatchStates: DispatchQueue,
   actionRecursionGuards: AsyncLocalStorage<Set<string>>,
   asyncQueues: Map<string, AsyncQueueState>,
   warnedAsyncStopSources: Set<string>,
@@ -188,7 +162,7 @@ export async function dispatchHooks(
   sessionID: string,
   context: RuntimeActionContext = {},
   options: { canBlock?: boolean } = {},
-  dispatchStates: Map<string, DispatchState>,
+  dispatchStates: DispatchQueue,
   actionRecursionGuards: AsyncLocalStorage<Set<string>>,
   asyncQueues: Map<string, AsyncQueueState>,
   warnedAsyncStopSources: Set<string>,
@@ -215,62 +189,22 @@ export async function dispatchHooks(
   const hooksForEvent = eventHooks
 
   const dispatchKey = `${event}:${sessionID}`
-  const dispatchState = dispatchStates.get(dispatchKey)
-  if (dispatchState?.active) {
-    // P1-13 fix: snapshot the ALS recursion-guard store *now* so the queued
-    // dispatch re-enters the same frame on drain. `getStore()` returns the
-    // current Set if we are inside a withActionRecursionGuard run, or
-    // `undefined` if no guard is active — both cases are safe to capture.
-    const recursionGuardStore = actionRecursionGuards.getStore()
-    if (!options.canBlock) {
-      dispatchState.pending.push({ context, options, ...(recursionGuardStore ? { recursionGuardStore } : {}) })
-      return { blocked: false }
-    }
+  const previous = dispatchStates.get(dispatchKey)
+  // A host can synchronously deliver a tool: follow-up while its caller is
+  // awaiting sendPrompt. The active action guard prevents recursive delivery.
+  if (previous && actionRecursionGuards.getStore()?.size) return run()
 
-    return await new Promise<HookExecutionResult>((resolve, reject) => {
-      dispatchState.pending.push({
-        context,
-        options,
-        resolve,
-        reject,
-        ...(recursionGuardStore ? { recursionGuardStore } : {}),
-      })
-    })
-  }
-
-  const currentState = dispatchState ?? { active: false, pending: [] }
-  currentState.active = true
-  dispatchStates.set(dispatchKey, currentState)
-
-  let currentResult: HookExecutionResult = { blocked: false }
-  let currentError: unknown
-
+  // Register each continuation in its caller's async context. A failure goes
+  // only to that caller; the next request still runs with its own hook list.
+  const current = previous ? previous.then(run, run) : run()
+  dispatchStates.set(dispatchKey, current)
   try {
-    currentResult = await executeDispatchRequest({ context, options })
-  } catch (error) {
-    currentError = error
+    return await current
+  } finally {
+    if (dispatchStates.get(dispatchKey) === current) dispatchStates.delete(dispatchKey)
   }
 
-  if (currentState.pending.length > 0) {
-    // P2 #23 fix: previously the canBlock branch deferred drain via
-    // setTimeout(..., 0) and returned synchronously. That created a window
-    // where a fresh dispatch with the same key could race with the deferred
-    // drain's `dispatchStates.delete(dispatchKey)`. Always await inline so
-    // dispatch state lifetime is well-defined.
-    await drainPendingRequests()
-  } else {
-    currentState.active = false
-    currentState.pending = []
-    dispatchStates.delete(dispatchKey)
-  }
-
-  if (currentError !== undefined) {
-    throw currentError
-  }
-
-  return currentResult
-
-  async function executeDispatchRequest(request: DispatchRequest): Promise<HookExecutionResult> {
+  async function run(): Promise<HookExecutionResult> {
     const additionalContext: string[] = []
     const toolArgs: Record<string, unknown> = {}
     for (const hook of hooksForEvent) {
@@ -281,8 +215,8 @@ export async function dispatchHooks(
         projectDir,
         runBashHook,
         sessionID,
-        prepareRuntimeActionContext(projectDir, request.context),
-        request.options,
+        prepareRuntimeActionContext(projectDir, context),
+        options,
         actionRecursionGuards,
         asyncQueues,
         warnedAsyncStopSources,
@@ -304,31 +238,6 @@ export async function dispatchHooks(
     }
   }
 
-  async function drainPendingRequests(): Promise<void> {
-    try {
-      while (currentState.pending.length > 0) {
-        const request = currentState.pending.shift()!
-
-        try {
-          // P1-13 fix: re-enter the recursion-guard frame that was active
-          // when this request was parked. Without this, queued dispatches
-          // resume under an empty Set (or whatever the *current* frame
-          // happens to be) and the recursion guard either misses real
-          // re-entries or falsely dedupes unrelated ones.
-          const result = request.recursionGuardStore
-            ? await actionRecursionGuards.run(request.recursionGuardStore, () => executeDispatchRequest(request))
-            : await executeDispatchRequest(request)
-          request.resolve?.(result)
-        } catch (error) {
-          request.reject?.(error)
-        }
-      }
-    } finally {
-      currentState.active = false
-      currentState.pending = []
-      dispatchStates.delete(dispatchKey)
-    }
-  }
 }
 
 async function executeHook(
