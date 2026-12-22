@@ -398,6 +398,43 @@ async function checkFork() {
   console.log("omp RPC visits", visits().map(line => line.split("|").slice(0, 2).join(":")).join(" "))
 }
 
+async function checkAbort() {
+  const project = scenario("cancellation", { hooks: [
+    { event: "session.idle", actions: [record] },
+    { event: "session.idle", conditions: [{ matchesAnyPath: "a.ts" }], actions: [{ bash: "echo A >> hits" }] },
+    { event: "session.idle", conditions: [{ matchesAnyPath: "control.ts" }], actions: [follow("rpc-idle-marker")] },
+    { event: "session.deleted", actions: [record] },
+  ] }, [["write", { path: "a.ts", content: "written" }], ["bash", { command: "sleep 20" }]])
+  const file = path.join(project, "events.ndjson")
+  // Only count complete records while Bash is still appending to the file.
+  const rows = () => existsSync(file) ? readFileSync(file, "utf8").split("\n").slice(0, -1).map(JSON.parse) : []
+  let id
+  await rpc(project, [], async ({ initial, command, frames, wait }) => {
+    id = initial.sessionId
+    assert.ok(id)
+    await command("prompt", { message: "interrupt" })
+    await wait("bash start", () => frames.some(f => f.type === "tool_execution_start" && f.toolName === "bash"))
+    assert.deepEqual(rows(), [])
+    await command("abort")
+    await wait("cancelled idle", () => rows().length === 1 && existsSync(path.join(project, "hits")))
+    await command("prompt", { message: "unrelated" })
+    await wait("unrelated idle", () => rows().length === 2)
+    activeCalls[requests.length] = ["write", { path: "control.ts", content: "ok" }]
+    await command("prompt", { message: "control" })
+    await wait("interactive idle follow-up", () => requests.some(body => body.includes("rpc-idle-marker")) && rows().length >= 4)
+  })
+  assert.equal(readFileSync(path.join(project, "control.ts"), "utf8"), "ok")
+  assert.equal(requests.filter(body => body.includes("rpc-idle-marker")).length, 1)
+  assert.equal(readFileSync(path.join(project, "hits"), "utf8"), "A\n")
+  assert.equal(readFileSync(path.join(project, "a.ts"), "utf8"), "written")
+  const actual = rows().map(row => [row.session_id, row.event, files(row)])
+  assert.deepEqual(actual, [
+    [id, "session.idle", ["a.ts"]], [id, "session.idle", []],
+    [id, "session.idle", ["control.ts"]], [id, "session.idle", []], [id, "session.deleted", []],
+  ])
+  console.log(`${host} RPC ${id}: cancelled A, unrelated [], one control follow-up, cleanup`)
+}
+
 const sessions = () => readFileSync(path.join(cwd, "sessions.tsv"), "utf8").trim().split("\n").map(line => line.split("\t"))
 writeFileSync(models, JSON.stringify({ providers: { smoke } }), { flag: "wx" })
 let rows
@@ -457,6 +494,7 @@ try {
     await checkApproval()
     await checkDisconnect()
     if (!isPi) await checkFork()
+    await checkAbort()
   }
 } finally {
   server.closeAllConnections()
