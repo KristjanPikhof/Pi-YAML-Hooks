@@ -40,6 +40,8 @@ export const HOST_TOOL_NAMES: Readonly<Record<UnsupportedDiagnosticsHost, readon
     "grep", "find", "lsp", "checkpoint", "rewind", "context_notes", "new_context", "security_scan", "task",
     "wait", "todo", "web_search", "write", "memory_edit", "retain", "recall", "reflect", "learn",
     "manage_skill", "yield", "goal", "think", "video_read",
+    // OMP can expose these directly when the Bash command transport is off.
+    "resolve", "reject", "propose", "report_issue",
   ],
 }
 
