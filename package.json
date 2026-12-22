@@ -125,8 +125,8 @@
   "devDependencies": {
     "@earendil-works/pi-coding-agent": "1.11.0",
     "@earendil-works/pi-tui": "1.11.0",
-    "@oh-my-pi/pi-coding-agent": "19.8.8",
-    "@oh-my-pi/pi-tui": "19.8.8",
+    "@oh-my-pi/pi-coding-agent": "19.8.9",
+    "@oh-my-pi/pi-tui": "19.8.9",
     "@types/node": "^22.19.21",
     "typescript": "^5.9.3"
   },

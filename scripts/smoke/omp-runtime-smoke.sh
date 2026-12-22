@@ -27,7 +27,7 @@ TMUX_SOCKET="$SMOKE_ROOT/tmux.sock"
 SERVER_PID=""
 CLEANED=0
 TMUX_ACTIVE=0
-CURRENT_OMP_VERSION="19.8.8"
+CURRENT_OMP_VERSION="19.8.9"
 OMP_EXPECTED_VERSION="${OMP_EXPECTED_VERSION:-$CURRENT_OMP_VERSION}"
 
 fail() {
@@ -217,7 +217,7 @@ bun --eval '
 [[ -f "$PLUGIN_DIR/package.json" ]] || fail "installed plugin package.json is missing"
 [[ ! -e "$HOME_DIR/.pi" && ! -e "$PROJECT_DIR/.pi" ]] || fail "legacy .pi state leaked into the isolated smoke"
 
-if [[ "$OMP_EXPECTED_VERSION" == "$CURRENT_OMP_VERSION" ]]; then
+if [[ "$OMP_EXPECTED_VERSION" == "$CURRENT_OMP_VERSION" || "$OMP_EXPECTED_VERSION" == "19.8.8" ]]; then
   node "$ROOT_DIR/scripts/smoke/tool-turn.mjs" omp "$SMOKE_ROOT" "$AGENT_DIR"
 fi
 
