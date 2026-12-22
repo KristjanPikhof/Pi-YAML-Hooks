@@ -844,6 +844,42 @@ const cases: Case[] = [
     }),
   },
   {
+    name: "cancelled, paired and repeated OMP transitions clean up once per visit after idle",
+    run: () => withSandbox(async ({ projectDir, defaultAgentDir }) => {
+      writeOmpProjectHooks(projectDir, `hooks:
+  - { event: session.created, actions: [{ notify: created }] }
+  - { event: session.idle, actions: [{ bash: "sleep 0.1" }, { notify: idle }] }
+  - { event: session.deleted, actions: [{ bash: 'echo "$PI_SESSION_ID" >> visits' }, { notify: deleted }] }
+`)
+      writeTrust(defaultAgentDir, projectDir)
+      const harness = new FakeOmpHarness(projectDir, defaultAgentDir)
+      harness.register()
+      await harness.sessionStart()
+      await harness.emit("session_before_branch", { reason: "fork" })
+      await harness.agentStart() // cancelled
+      await harness.sessionStop()
+      const ending = harness.agentEnd()
+      await harness.sessionBeforeSwitch("resume")
+      await harness.emit("session_before_branch", { reason: "branch" })
+      harness.replaceSession("child")
+      await harness.emit("session_branch", { reason: "branch" })
+      await harness.sessionSwitch("fork")
+      await harness.sessionStart()
+      await ending
+      await harness.sessionBeforeSwitch("resume")
+      harness.replaceSession("session-1")
+      await harness.sessionSwitch("resume")
+      await harness.sessionStart()
+      await harness.emit("session_before_branch", { reason: "fork" })
+      await harness.sessionShutdown("quit")
+      await harness.sessionShutdown("quit")
+      const visits = readFileSync(path.join(projectDir, "visits"), "utf8").trim()
+      const order = harness.notifications.join()
+      return visits === "session-1\nchild\nsession-1" && order === "created,idle,deleted,deleted,deleted"
+        ? { ok: true } : { ok: false, detail: JSON.stringify({ visits, order }) }
+    }),
+  },
+  {
     name: "OMP shutdown waits for an in-flight idle hook before session.deleted",
     run: () => withSandbox(async ({ projectDir, defaultAgentDir }) => {
       writeOmpProjectHooks(projectDir, `hooks:

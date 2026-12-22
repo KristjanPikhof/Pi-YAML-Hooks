@@ -194,6 +194,10 @@ export function installSessionLifecycleHandlers(
   if (hostKind === "omp") {
     // OMP replaces its manager before session_switch. Capture the old
     // metadata and ancestry now, but another extension can still cancel.
+    // A new turn in the source session means a proposed departure was cancelled.
+    pi.on("agent_start", (_event, ctx) => {
+      if (pendingOmpSwitch?.sessionId === safeGetSessionId(ctx.sessionManager)) pendingOmpSwitch = undefined;
+    });
     type Transition = { reason?: unknown };
     const captureSource = (event: Transition, ctx: ExtensionContext) => {
       rememberContext(ctx.cwd, ctx);
@@ -216,7 +220,7 @@ export function installSessionLifecycleHandlers(
         await dispatchSessionDeleted(
           completedSwitch.cwd,
           completedSwitch.sessionId,
-          completedSwitch.reason,
+          completedSwitch.reason ?? extractReason(event),
           completedSwitch.sessionMetadata,
         );
       }
@@ -250,7 +254,7 @@ export function installSessionLifecycleHandlers(
     const sessionId = safeGetSessionId(ctx.sessionManager);
     if (!sessionId) return;
     const sessionMetadata = captureSessionMetadata(ctx, hostKind, pi);
-    if (pendingOmpSwitch?.sessionId === sessionId) pendingOmpSwitch = undefined;
+    pendingOmpSwitch = undefined;
     await dispatchSessionDeleted(ctx.cwd, sessionId, extractReason(event), sessionMetadata);
   });
 }
