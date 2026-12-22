@@ -10,6 +10,7 @@ import {
   writeSync,
 } from "node:fs"
 import path from "node:path"
+import { redactSensitiveContent } from "./bash-executor.js"
 import { getHookHostProfile } from "./host-profile.js"
 import { redactSensitiveField } from "./session-state.js"
 
@@ -61,7 +62,6 @@ const MAX_STRING_LENGTH = 2_048
 const MAX_ARRAY_LENGTH = 50
 const MAX_OBJECT_KEYS = 50
 const MAX_DEPTH = 5
-const REDACTED = "[REDACTED]"
 
 // P3-9: rotate the log file when it exceeds this many bytes. Single rotation
 // copy with a `.1` suffix — older copies are dropped. Override via
@@ -420,50 +420,4 @@ function truncateString(value: string): string {
   }
 
   return `${value.slice(0, MAX_STRING_LENGTH)}… [truncated ${value.length - MAX_STRING_LENGTH} chars]`
-}
-
-function redactSensitiveContent(value: string): string {
-  return (
-    value
-      // PEM blocks (private keys, RSA keys, etc.) — collapse the entire block to a marker
-      .replace(
-        /-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY-----[\s\S]*?-----END (?:[A-Z0-9 ]+ )?PRIVATE KEY-----/g,
-        REDACTED,
-      )
-      // GitHub tokens (ghp_, gho_, ghu_, ghs_, ghr_) and fine-grained github_pat_
-      .replace(/\bgh[opusr]_[A-Za-z0-9]{20,255}\b/g, REDACTED)
-      .replace(/\bgithub_pat_[A-Za-z0-9_]{20,255}\b/g, REDACTED)
-      // GitLab personal access tokens
-      .replace(/\bglpat-[A-Za-z0-9_-]{20,255}\b/g, REDACTED)
-      // Slack tokens (xoxb-, xoxp-, xoxa-, xoxr-, xoxs-)
-      .replace(/\bxox[bpars]-[A-Za-z0-9-]{10,255}\b/g, REDACTED)
-      // Basic-auth credentials embedded in URLs: scheme://user:pass@host
-      .replace(
-        /\b((?:https?|ftp|ssh|git|mongodb|postgres(?:ql)?|mysql|redis|amqp):\/\/)([^\s:/@]+):([^\s/@]+)@/gi,
-        `$1$2:${REDACTED}@`,
-      )
-      // Authorization: Bearer <token>
-      .replace(/\b(authorization\s*:\s*bearer\s+)([^\s]+)/gi, `$1${REDACTED}`)
-      // Quoted secret assignments (api_key="..." / token: "..." / etc.)
-      .replace(
-        /((?:\\?["'])?(?:api[-_ ]?key|token|secret|password|passwd|pwd)(?:\\?["'])?[^\S\r\n]*[:=][^\S\r\n]*)(\\?["'])(.*?)(\2)/gi,
-        (_match, prefix: string, openingQuote: string, _secretValue: string, closingQuote: string) =>
-          `${prefix}${openingQuote}${REDACTED}${closingQuote}`,
-      )
-      // Unquoted secret assignments (api-key=..., token: ..., etc.)
-      .replace(
-        /(["']?(?:api[-_ ]?key|token|secret|password|passwd|pwd)["']?[^\S\r\n]*[:=][^\S\r\n]*)([^\s,"'}\]`]+)/gi,
-        `$1${REDACTED}`,
-      )
-      // Uppercase env-style names ending in KEY/TOKEN/SECRET/PASSWORD: GITHUB_TOKEN=abc, AWS_SECRET_ACCESS_KEY: ...
-      .replace(
-        /\b([A-Z][A-Z0-9_]*_(?:KEY|TOKEN|SECRET|PASSWORD))(\s*[:=]\s*)(["']?)([^\s,"'}\]`]+)\3/g,
-        (_match, name: string, sep: string, quote: string) => `${name}${sep}${quote}${REDACTED}${quote}`,
-      )
-      // JWT shape: three dot-separated base64url segments.
-      .replace(
-        /\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/g,
-        REDACTED,
-      )
-  )
 }
