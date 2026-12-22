@@ -124,6 +124,28 @@ const cases: Case[] = [
     },
   },
   {
+    name: "a detached follow-up keeps its recursion guard without suppressing a later independent action",
+    run: async () => {
+      let prompts = 0
+      let nested!: Promise<void>
+      const after = (path: string) => runtime["tool.execute.after"]({ tool: "read", callID: path, sessionID: "s", args: { path } })
+      const runtime = createHooksRuntime({ ...createFakeHost(), sendPrompt: () => {
+        if (++prompts === 1) nested = new Promise<void>(resolve => setImmediate(resolve)).then(() => after("nested"))
+      } }, {
+        directory: "/repo",
+        hooks: parseHooksFile("hooks.yaml", `hooks:
+  - event: tool.after.read
+    actions: [{ tool: { name: read } }]`).hooks,
+      })
+      await after("outer")
+      await nested
+      assert.equal(prompts, 1)
+      await after("independent")
+      assert.equal(prompts, 2)
+      return { ok: true }
+    },
+  },
+  {
     name: "later actions and guards see cumulative rewrites; blocked calls never change host arguments",
     run: async () => {
       const seen: unknown[] = []
