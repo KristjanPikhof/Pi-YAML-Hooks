@@ -352,6 +352,52 @@ async function checkDisconnect() {
   console.log(`${host} RPC ${id} pending confirmation: EOF without approval, no file, one cleanup`)
 }
 
+async function checkFork() {
+  const events = ["session.created", "session.deleted", "session.idle"]
+  const hooks = events.map(event => ({ event, actions: [
+    { bash: `echo "${event}|$PI_SESSION_ID|$PI_SESSION_FILE|$PI_MODEL" >> visits` },
+  ] }))
+  const project = scenario("departures", { hooks }, [["read", { path: "seed" }]], { seed: "sample" })
+  const cancel = path.join(project, "cancel-first.ts")
+  writeFileSync(cancel, `export default pi => {
+    let first = true
+    pi.on("session_before_branch", () => { if (first) { first = false; return { cancel: true } } })
+  }`)
+  const visits = () => readFileSync(path.join(project, "visits"), "utf8").trim().split("\n")
+  let expected
+  await rpc(project, [], async ({ command, wait, frames }) => {
+    async function prompt(message) {
+      const start = frames.length
+      await command("prompt", { message })
+      await wait(message, () => frames.slice(start).some(frame => frame.type === "agent_end"))
+      return command("get_state")
+    }
+    await prompt("first")
+    const parent = await prompt("second")
+    const { messages } = await command("get_branch_messages")
+    const entryId = messages.at(-1).entryId
+    assert.ok(entryId && parent.sessionId && parent.sessionFile)
+    assert.equal((await command("fork", { entryId })).cancelled, true)
+    assert.equal((await command("get_state")).sessionId, parent.sessionId)
+    assert.ok(!visits().some(line => line.startsWith("session.deleted")))
+    assert.equal((await command("branch", { entryId })).cancelled, false)
+    const branch = await prompt("branch turn")
+    assert.ok(branch.sessionId && branch.sessionFile)
+    await command("switch_session", { sessionPath: parent.sessionFile })
+    assert.equal((await command("get_state")).sessionId, parent.sessionId)
+    assert.equal((await command("fork", { entryId })).cancelled, false)
+    const fork = await prompt("fork turn")
+    assert.ok(fork.sessionId && fork.sessionFile)
+    assert.equal(new Set([parent.sessionId, branch.sessionId, fork.sessionId]).size, 3)
+    const row = (event, state) => [event, state.sessionId, state.sessionFile, "smoke-model"].join("|")
+    expected = [row("session.created", parent), row("session.idle", parent), row("session.idle", parent),
+      row("session.deleted", parent), row("session.idle", branch), row("session.deleted", branch),
+      row("session.deleted", parent), row("session.idle", fork), row("session.deleted", fork)]
+  }, ["-e", cancel])
+  assert.deepEqual(visits(), expected)
+  console.log("omp RPC visits", visits().map(line => line.split("|").slice(0, 2).join(":")).join(" "))
+}
+
 const sessions = () => readFileSync(path.join(cwd, "sessions.tsv"), "utf8").trim().split("\n").map(line => line.split("\t"))
 writeFileSync(models, JSON.stringify({ providers: { smoke } }), { flag: "wx" })
 let rows
@@ -410,6 +456,7 @@ try {
     }
     await checkApproval()
     await checkDisconnect()
+    if (!isPi) await checkFork()
   }
 } finally {
   server.closeAllConnections()
