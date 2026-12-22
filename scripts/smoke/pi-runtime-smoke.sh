@@ -415,9 +415,14 @@ try {
     await rpc("prompt", { message: "Run the deterministic runtime smoke tool sequence now." });
     await waitUntilIdle();
     await waitForNewExactEvent("session.idle", idleRowsBeforePrompt);
+    const deletedBeforeSwitch = countExactEvent("session.deleted");
+    const vetoed = await rpc("new_session");
+    if (!vetoed.data.cancelled || countExactEvent("session.deleted") !== deletedBeforeSwitch) {
+      throw new Error("a cancelled new_session must leave the session active");
+    }
     const newSession = await rpc("new_session");
     if (newSession.data.cancelled !== false) throw new Error(`new_session cancelled: ${JSON.stringify(newSession.data)}`);
-    await sleep(500);
+    if (countExactEvent("session.deleted") !== deletedBeforeSwitch + 1) throw new Error("expected exactly one cleanup on new_session");
   } else if (mode === "invalid") {
     await rpc("get_commands");
     await slash("/hooks-validate");
@@ -525,30 +530,36 @@ if pid == 0:
 fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", 32, 120, 0, 0))
 os.set_blocking(fd, False)
 data = bytearray()
-def collect(seconds):
-    deadline = time.time() + seconds
-    while time.time() < deadline:
+def collect(seconds, marker=None):
+    start = len(data)
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
         readable, _, _ = select.select([fd], [], [], 0.1)
         if fd in readable:
             try:
                 chunk = os.read(fd, 65536)
             except OSError:
-                return
+                break
             if not chunk:
-                return
+                break
             data.extend(chunk)
-collect(2.0)
+            if marker and data.find(marker, start) >= 0:
+                return
+    if marker:
+        os.kill(pid, signal.SIGTERM)
+        sys.exit(f"Pi TUI did not display {marker!r}")
+
+# Pi installs completion after session_start, before listing extensions.
+collect(15, b"[Extensions]")
 os.write(fd, b"/hooks-st")
-collect(1.0)
+collect(5, b"/hooks-status")
 os.write(fd, b"\t")
-collect(0.5)
+collect(5, b"/hooks-status")
 os.write(fd, b"\r")
-collect(0.5)
-os.write(fd, b"\r")
-collect(1.5)
+collect(5, b"Hooks status for")
 os.write(fd, b"!printf 'tui-user-bash\\n' > .pi/hooks-smoke/tui-user-bash.txt")
 os.write(fd, b"\r")
-collect(1.0)
+collect(5, b"Allow this bash command")
 os.write(fd, b"\r")
 user_bash_marker = os.path.join(project_dir, ".pi", "hooks-smoke", "tui-user-bash.txt")
 for _ in range(25):
@@ -616,7 +627,7 @@ run_automated() {
   local real_home="${HOME:?HOME must be set}"
   local pi_bin
   pi_bin="$(command -v pi)"
-  local smoke_root
+  # The EXIT trap can run after this function's locals go out of scope.
   smoke_root="$(mktemp -d "${TMPDIR:-/tmp}/pi-yaml-hooks-pi-automated.XXXXXX")"
   smoke_root="$(cd "$smoke_root" && pwd -P)"
   local isolated_home="$smoke_root/home"
@@ -634,7 +645,7 @@ run_automated() {
   local checkout_snapshot_before
   local checkout_snapshot_after
   local trust_file="$agent_dir/trusted-projects.json"
-  local mock_pid=""
+  mock_pid=""
   local pass_count=0
   local interactive_row=""
   local isolated_env=(
@@ -656,7 +667,9 @@ run_automated() {
     fi
     rm -rf "$smoke_root"
   }
-  trap cleanup EXIT INT TERM
+  trap cleanup EXIT
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
 
   finish_cleanup() {
     cleanup
@@ -908,6 +921,26 @@ EOF
 
   local trusted_rpc="$transcript_dir/trusted-rpc.ndjson"
   local trusted_err="$transcript_dir/trusted-stderr.txt"
+  # Load a second package after the plugin. A loose extension would run first
+  # and prevent the plugin from seeing the cancellable switch at all.
+  mkdir -p "$agent_dir/veto/extensions"
+  cat > "$agent_dir/veto/extensions/index.ts" <<'TS'
+export default function (pi) {
+  let first = true;
+  pi.on("session_before_switch", () => {
+    if (!first) return;
+    first = false;
+    return { cancel: true };
+  });
+}
+TS
+  node --input-type=module - "$agent_dir/settings.json" <<'NODE'
+import fs from "node:fs";
+const file = process.argv[2];
+const settings = JSON.parse(fs.readFileSync(file, "utf8"));
+settings.packages.push("./veto");
+fs.writeFileSync(file, JSON.stringify(settings));
+NODE
   env "${common_env[@]}" node "$rpc_driver" "$pi_bin" "$project_dir" "$trusted_rpc" "$trusted_err" trusted "$sessions_dir/trusted" "$events_file"
   assert_contains "$trusted_rpc" "Project trusted: yes"
   assert_contains "$trusted_rpc" "$global_config"
@@ -920,6 +953,7 @@ EOF
   assert_contains "$trusted_rpc" '"method":"notify"'
   assert_contains "$trusted_rpc" '"method":"setStatus"'
   assert_contains "$trusted_rpc" '"command":"new_session"'
+  assert_contains "$trusted_rpc" '"cancelled":true'
   assert_contains "$trusted_rpc" '"cancelled":false'
   assert_file "$default_log"
   assert_file "$evidence_dir/rpc-bash.txt"
