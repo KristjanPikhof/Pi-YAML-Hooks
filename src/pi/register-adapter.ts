@@ -226,8 +226,12 @@ export function registerAdapter(
     let pending: Promise<void> | undefined;
     try {
       const runtime = getRuntimeFor(ctx.cwd);
-      pending = runtime.event(buildSessionIdleEvent(sessionId, sessionMetadata));
-      // OMP and older Pi can start shutdown without awaiting agent_end.
+      // OMP and older Pi can start another turn without awaiting agent_end.
+      // Finish consuming the prior snapshot before taking the next one. Its
+      // handler reports any failure; a failed turn must not skip the next one.
+      const previous = pendingIdle.get(sessionId);
+      const dispatch = () => runtime.event(buildSessionIdleEvent(sessionId, sessionMetadata));
+      pending = previous ? previous.then(dispatch, dispatch) : dispatch();
       pendingIdle.set(sessionId, pending);
       await pending;
     } catch (error) {

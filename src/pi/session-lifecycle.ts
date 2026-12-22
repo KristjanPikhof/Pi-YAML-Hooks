@@ -26,6 +26,7 @@ import {
   extractReason,
 } from "./event-mappers.js";
 import { safeGetSessionId } from "./host-adapter.js";
+import { getRootSessionId } from "./session-lineage.js";
 import { captureSessionMetadata } from "./session-metadata.js";
 
 // Reserve at least 500 ms of OMP's two-second shutdown window for deletion hooks.
@@ -92,6 +93,8 @@ export function installSessionLifecycleHandlers(
   ): Promise<void> => {
     if (!markSessionDeleted(sessionId)) return;
     try {
+      const idle = deps.pendingIdle.get(sessionId);
+      if (idle) await waitForIdle(idle);
       const runtime = getRuntimeFor(cwd);
       await runtime.event(buildSessionDeletedEvent(sessionId, reason, sessionMetadata));
     } catch (error) {
@@ -209,17 +212,6 @@ export function installSessionLifecycleHandlers(
     if (!sessionId) return;
     const sessionMetadata = captureSessionMetadata(ctx, hostKind, pi);
     if (pendingOmpSwitch?.sessionId === sessionId) pendingOmpSwitch = undefined;
-    const idle = deps.pendingIdle.get(sessionId);
-    if (idle) {
-      let timer: ReturnType<typeof setTimeout> | undefined;
-      const deadline = new Promise<void>((resolve) => { timer = setTimeout(resolve, IDLE_DRAIN_MS); });
-      try {
-        // The agent_end handler reports failures. Cleanup still has to run.
-        await Promise.race([idle.catch(() => {}), deadline]);
-      } finally {
-        clearTimeout(timer);
-      }
-    }
     await dispatchSessionDeleted(ctx.cwd, sessionId, extractReason(event), sessionMetadata);
   });
 
@@ -234,6 +226,9 @@ export function installSessionLifecycleHandlers(
     const sessionMetadata = captureSessionMetadata(ctx, hostKind, pi);
     const reason = extractReason(event);
     if (hostKind === "omp") {
+      // session_switch has the replacement manager. Even an unused fork
+      // needs the old manager's parent link for scoped deletion hooks.
+      getRootSessionId(sessionId, ctx.sessionManager, hostKind);
       pendingOmpSwitch = { cwd: ctx.cwd, sessionId, sessionMetadata, ...(reason ? { reason } : {}) };
       return;
     }
@@ -246,4 +241,15 @@ export function installSessionLifecycleHandlers(
       { trigger: "session_before_switch", ...(reason ? { reason } : {}) },
     );
   });
+}
+
+async function waitForIdle(idle: Promise<void>): Promise<void> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const deadline = new Promise<void>((resolve) => { timer = setTimeout(resolve, IDLE_DRAIN_MS); });
+  try {
+    // The agent_end handler reports failures. Cleanup still has to run.
+    await Promise.race([idle.catch(() => {}), deadline]);
+  } finally {
+    clearTimeout(timer);
+  }
 }

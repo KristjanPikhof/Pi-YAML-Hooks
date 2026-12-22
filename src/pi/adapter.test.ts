@@ -510,6 +510,36 @@ const cases: Case[] = [
       return atShutdown === "idle,deleted" ? { ok: true } : { ok: false, detail: atShutdown }
     }),
   },
+  ...(["pi", "omp"] as const).map(host => ({
+    name: `${host} overlapping turns consume idle changes once and finish before a switch or shutdown`,
+    run: () => withIsolatedProject(true, async projectDir => {
+      writeProjectHooks(projectDir, `hooks:
+  - event: session.idle
+    conditions: [{ matchesAnyPath: first.ts }]
+    actions: [{ bash: "sleep 0.1" }, { notify: first }]
+  - event: session.idle
+    conditions: [{ matchesAnyPath: second.ts }]
+    actions: [{ notify: second }]
+  - { event: session.deleted, actions: [{ notify: deleted }] }
+`)
+      const harness = new FakePiHarness(projectDir, "overlap", host)
+      harness.register()
+      const turn = async (path: string) => {
+        await harness.agentStart()
+        await harness.toolResult("write", path, { path })
+        if (host === "omp") await harness.sessionStop()
+      }
+      await turn("first.ts")
+      const first = harness.agentEnd()
+      await turn("second.ts")
+      const second = harness.agentEnd()
+      if (host === "pi") await harness.sessionBeforeSwitch("new")
+      else await harness.sessionShutdown("quit")
+      const actual = harness.notifications.join()
+      await Promise.all([first, second])
+      return actual === "first,second,deleted" ? { ok: true } : { ok: false, detail: actual }
+    }),
+  })),
   {
     name: "session.idle waits for agent_settled when agent_end is not yet idle",
     run: async () =>
@@ -992,6 +1022,24 @@ const cases: Case[] = [
           ? { ok: true }
           : { ok: false, detail: `notifications=${JSON.stringify(harness.notifications)}` }
       }),
+  },
+  {
+    name: "OMP remembers an unused fork's ancestry before switching to another session",
+    run: () => withIsolatedProject(true, async projectDir => {
+      writeProjectHooks(projectDir, `hooks:
+  - { event: session.deleted, scope: main, actions: [{ notify: main }] }
+  - { event: session.deleted, scope: child, actions: [{ notify: child }] }
+`)
+      const harness = new FakePiHarness(projectDir, "unused-fork", "omp")
+      harness.parentSession = "00000000-0000-7000-8000-000000000004"
+      harness.register()
+      await harness.sessionStart("resume")
+      await harness.sessionBeforeSwitch("resume")
+      harness.replaceSession("other-session")
+      await harness.sessionSwitch("resume")
+      const actual = harness.notifications.join()
+      return actual === "child" ? { ok: true } : { ok: false, detail: actual }
+    }),
   },
   {
     name: "OMP fork with a parent UUID runs only child hooks, even for a late result",
