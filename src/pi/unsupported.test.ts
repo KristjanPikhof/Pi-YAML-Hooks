@@ -13,6 +13,18 @@ interface Case {
 }
 
 const cases: Case[] = [
+  ...[
+    { host: "Pi", policy: piHookPolicy, names: ["codemode", "tool_search", "list_mcp_resources", "list_mcp_resource_templates", "read_mcp_resource"], foreign: "gitlab" },
+    { host: "OMP", policy: ompHookPolicy, names: ["wait", "gitlab", "video_read", "hub"], foreign: "codemode" },
+  ].map(({ host, policy, names, foreign }): Case => ({
+    name: `${host} recognizes its own tools and still flags tools specific to the other host`,
+    policy,
+    yaml: JSON.stringify({ hooks: [...names, foreign].map(name => ({ event: `tool.after.${name}`, actions: [{ notify: "done" }] })) }),
+    check: ({ errors, advisories = [] }) => ({
+      ok: !errors.length && advisories.length === 1 && advisories[0].includes(`#hooks[${names.length}]`),
+      detail: JSON.stringify({ errors, advisories }),
+    }),
+  })),
   ...Object.entries({ Pi: piHookPolicy, OMP: ompHookPolicy }).map(([host, policy]): Case => ({
     name: `${host} rejects unsupported replacements without discarding valid disables`,
     policy,
