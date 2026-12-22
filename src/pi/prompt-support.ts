@@ -214,13 +214,12 @@ function appendBlocksToSystemPromptOptions(
 ): boolean {
   const carrier = event as { systemPromptOptions?: { sections?: Record<string, string>; forceSystemPrompt?: string } }
   const options = carrier.systemPromptOptions
-  if (!options || typeof options !== "object" || options.forceSystemPrompt !== undefined) {
+  // Pi < 0.86 also passes options, but it never renders a sections field
+  // created by an extension. Modern Pi supplies its own mutable collection.
+  if (!options?.sections || typeof options.sections !== "object" || options.forceSystemPrompt !== undefined) {
     return false
   }
 
-  if (!options.sections || typeof options.sections !== "object") {
-    options.sections = {}
-  }
   const existing = options.sections[PI_YAML_HOOKS_SECTION_TAG]
   const addition = blocks.join("\n\n")
   options.sections[PI_YAML_HOOKS_SECTION_TAG] =
