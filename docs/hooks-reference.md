@@ -173,7 +173,9 @@ actions:
 
 The current matching Pi or OMP session receives a follow-up prompt asking it to use the named tool. The agent decides whether to run it. If you need a command to run directly, use `bash:`. A `tool:` action cannot target another session.
 
-On OMP `18` and later the follow-up is delivered as a non-interrupting `aside` at the next step boundary; older hosts queue it as a normal follow-up.
+Pi and older OMP versions queue a normal follow-up. OMP `18` and later use `aside`: the message arrives at the next step boundary during a turn and can start a new turn when idle. Use a [path condition](#conditions) on idle follow-ups so an unchanged session doesn't keep requesting work.
+
+The host receives the original `args`, including any secrets. Keep credentials out of prompts. The extension masks sensitive fields in its own [debug log](./debugging-hooks.md#trace-one-hook).
 
 ### `notify`
 

@@ -15,6 +15,7 @@ const isPi = host === "pi"
 const lifecycleOnly = mode === "--lifecycle-only"
 const cwd = path.join(root, "tool-turn")
 const config = path.join(cwd, `.${host}`, "hook")
+const debugLog = path.join(cwd, "hooks.ndjson")
 const models = path.join(agentDir, isPi ? "models.json" : "models.yml")
 const target = isPi ? "@types/会議　メモ.ts" : "@types/generated.ts"
 const edited = lifecycleOnly ? "sample.txt" : "@types/space test.ts"
@@ -45,7 +46,7 @@ const hooks = lifecycleOnly ? lifecycle : [
   { event: "tool.before.write", action: "modify", actions: [{ bash: `if grep -q 'requested.ts'; then echo '{"tool_args":{"path":"${target}"}}'; fi` }] },
   { event: "tool.before.bash", action: "stop", actions: [{ bash: "if grep -q 'touch blocked'; then echo blocked-by-hook >&2; exit 2; fi" }] },
   { event: "tool.before.grep", actions: [{ confirm: { message: "Allow search?" } }] },
-  { event: "tool.after.read", actions: [{ tool: { name: "read", args: { path: "follow-up-marker" } } }] },
+  { event: "tool.after.read", actions: [{ tool: { name: "read", args: { path: "follow-up-marker", auth: "synthetic-credential" } } }] },
   { event: "tool.after.write", async: true, actions: [{ bash: "touch async-ran" }] },
   { event: "file.changed", scope: "main", conditions: ["matchesCodeFiles", { matchesAnyPath: ["@types/**", "src/**"] }, { matchesAllPaths: "**/*.ts" }], actions: [record] },
   { event: "file.changed", scope: "child", actions: [{ bash: "touch wrong-scope" }] },
@@ -121,6 +122,7 @@ async function runTurn(...sessionArgs) {
         PI_CODING_AGENT_DIR: agentDir, npm_config_prefix: process.env.npm_config_prefix, NPM_CONFIG_PREFIX: process.env.NPM_CONFIG_PREFIX,
       } : { OMP_PROFILE: process.env.OMP_PROFILE, OMP_SKIP_SETUP: "1" }),
       PI_YAML_HOOKS_TRUST_PROJECT: "1",
+      PI_YAML_HOOKS_DEBUG: "1", PI_YAML_HOOKS_LOG_FILE: debugLog,
     },
   })
   // Both CLIs read piped input until EOF before starting a turn.
@@ -143,7 +145,10 @@ try {
     assert.ok(requests[2].includes("blocked-by-hook"), "bash guard did not block")
     assert.ok(requests[3].includes("Blocked by user via confirm action"), "headless confirmation did not deny")
     assert.ok(requests[8].includes("protected-by-hook"), "guard missed a rewritten destination")
-    assert.ok(requests.at(-1).includes("follow-up-marker"), "tool follow-up missing")
+    const last = requests.at(-1)
+    assert.ok(last.includes("follow-up-marker") && last.includes("synthetic-credential"), "tool follow-up missing or altered")
+    const log = readFileSync(debugLog, "utf8")
+    assert.ok(log.includes("follow-up-marker") && !log.includes("synthetic-credential"), "unsafe follow-up diagnostics")
   }
 
   // The model returns only text on subsequent turns. Reopen the fork in a

@@ -36,6 +36,7 @@ Each line is one JSON record. Follow the event and session ID through these reco
 | `hook_match` or `hook_skip` | The hook matched or a filter excluded it. Look for `scope_mismatch`, `matchesAnyPath_failed` or `matchesAllPaths_no_paths`. |
 | `action_start` | The action started. If the next record is missing, check the timeout or whether the host exited. |
 | `action_result` | The action succeeded, failed, blocked a call or lacked a required host feature. |
+| `host_send_prompt` | When OMP reports delivery asynchronously, check this record for the outcome. `PromptDroppedError` means OMP declined the request, for example after an abort or a cost limit. The extension doesn't retry. |
 
 From the package or repository root, use the [log helper](../scripts/tail-hook-log.sh) with the path from the running session. Run one command at a time and press Ctrl+C to stop.
 

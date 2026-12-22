@@ -168,10 +168,18 @@ const handleTool: ActionHandler = async ({
     const args = action.tool.args ?? {}
     const prompt = prefix + JSON.stringify(args)
     const actionKey = `${event}:${targetSessionID}:tool:${sourceFilePath}:${JSON.stringify(action.tool)}`
-    let delivery: HostDeliveryResult = { status: "accepted" }
-    await withActionRecursionGuard(actionRecursionGuards, actionKey, async () => {
-      delivery = normalizeHostDeliveryResult(await host.sendPrompt(targetSessionID, prompt))
+    const delivery = await withActionRecursionGuard(actionRecursionGuards, actionKey, async () => {
+      const result = await host.sendPrompt(targetSessionID, prompt)
+      if (result && result.status === "pending") return result
+      return normalizeHostDeliveryResult(result)
     })
+    if (!delivery) return { blocked: false }
+    if (delivery.status === "pending") {
+      logger.debug("action_result", "Follow-up prompt delivery is pending.", {
+        cwd: projectDir, event, sessionId: sessionID, hookId, hookSource: sourceFilePath, action: actionType, toolName: action.tool.name,
+      })
+      return { blocked: false }
+    }
     const deliveryDetails = {
       targetSessionID,
       prompt: logger.enabled ? prefix + JSON.stringify(args, redactSensitiveField) : undefined,

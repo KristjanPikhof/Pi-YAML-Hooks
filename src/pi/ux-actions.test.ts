@@ -567,7 +567,8 @@ const runtimeCases: RuntimeCase[] = [
         host.sendPrompt("s1", "hello")
         return { ok: false, detail: "sendPrompt did not throw" }
       } catch (error) {
-        return error instanceof Error && /sendUserMessage failed: send failed/i.test(error.message)
+        return error instanceof Error && error.message === "sendUserMessage failed." &&
+          error.cause instanceof Error && error.cause.message === "send failed"
           ? { ok: true }
           : { ok: false, detail: String(error) }
       }
