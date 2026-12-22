@@ -28,3 +28,17 @@ test("guard checks every direct path and OMP open header", () => {
   assert.equal(safe.status, 0)
   assert.equal(safe.stderr, "")
 })
+
+test("guard checks both sides of moves and all members of mixed calls", () => {
+  for (const args of [
+    { path: "ok", edits: [{ rename: ".env" }] },
+    { edits: [{ path: "ok" }, { path: ".env", move: "ok" }] },
+    { path: "ok", input: "@@:open .env" },
+    { input: "*** Begin Patch\n*** Update File: ok\n*** Move to: secrets/a\n*** End Patch" },
+    { input: "*** Update File: .env\n*** Move to: ok" },
+    { input: "[ok#A0B1]\nMV .env" },
+    { input: "[.env#A0B1]\nMV ok" },
+  ]) assert.equal(guard(args).status, 2)
+  assert.equal(guard({ path: "old", edits: [{ rename: "new" }] }).status, 0)
+  assert.equal(guard({ input: "@@:open ok\n@@:find\nx\n@@:rep\nMV .env\n*** Move to: .env" }).status, 0)
+})

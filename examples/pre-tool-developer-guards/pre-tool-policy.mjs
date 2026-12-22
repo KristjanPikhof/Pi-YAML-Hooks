@@ -21,13 +21,30 @@ if (toolName === "bash") {
 }
 
 if (toolName === "write" || toolName === "edit") {
-  for (const target of [toolArgs.path, toolArgs.filePath, toolArgs.file_path, toolArgs.file]) {
-    checkTarget(target)
-  }
-  if (toolName === "edit" && typeof toolArgs.input === "string") {
-    for (const line of toolArgs.input.split("\n")) {
-      if (line.startsWith("@@:open ")) checkTarget(openPath(line.slice(8).trim()))
+  checkPaths(toolArgs)
+  if (toolName === "edit") {
+    if (Array.isArray(toolArgs.edits)) {
+      for (const edit of toolArgs.edits) if (isRecord(edit)) checkPaths(edit)
     }
+    if (typeof toolArgs.input === "string") checkScript(toolArgs.input)
+  }
+}
+
+function checkPaths(entry) {
+  for (const key of ["path", "filePath", "file_path", "file", "sourcePath", "fromPath", "move", "rename", "toPath"]) {
+    if (key in entry) checkTarget(entry[key])
+  }
+}
+
+function checkScript(input) {
+  // A sloppy replacement can contain literal patch and hashline headers.
+  const sloppy = input.trimStart().startsWith("@@:open")
+  for (const line of input.split(/\r?\n/)) {
+    if (line.startsWith("@@:open ")) checkTarget(openPath(line.slice(8).trim()))
+    if (sloppy) continue
+    const patch = /^(?:\*\*\* (?:(?:Add|Update|Delete|Edit) File:|Move to:)|MV) (.*)$/.exec(line)
+    const hashline = /^\[(.+)#[a-fA-F0-9]{4}\]$/.exec(line)
+    if (patch || hashline) checkTarget((patch ?? hashline)[1].trim())
   }
 }
 
