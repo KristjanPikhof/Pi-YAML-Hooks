@@ -207,6 +207,30 @@ const cases: Case[] = [
     },
   },
   {
+    name: "rejected OMP files need evidence of a change, alone or in a batch",
+    run: () => {
+      const rejected = { path: "b.ts", rejected: "Operation 1 did not match b.ts.", diff: "" };
+      for (const [evidence, applied] of [
+        [{}, false], [{ oldText: "initial" }, false],
+        [{ oldText: "initial", newText: "initial" }, false],
+        [{ oldText: "initial", newText: "" }, true], [{ diff: "-1|initial" }, true],
+      ] as const) {
+        const file = { ...rejected, ...evidence };
+        for (const details of [file, { perFileResults: [file] }]) {
+          const mapped = mapToolResultToAfterInput({
+            toolName: "edit", input: { path: "requested.ts" }, details,
+          } as unknown as ToolResultMapperEvent, "s", undefined, "omp");
+          const args = mapped.args ?? {};
+          if (getToolAffectedPaths("edit", args).join() !== (applied ? "b.ts" : "") ||
+              (!applied && JSON.stringify(args.edits) !== "[]")) {
+            return { ok: false, detail: JSON.stringify({ details, args }) };
+          }
+        }
+      }
+      return { ok: true };
+    },
+  },
+  {
     name: "mixed OMP multi-file edit exposes only successful result paths",
     run: () => {
       const mapped = mapToolResultToAfterInput(
@@ -231,6 +255,7 @@ const cases: Case[] = [
             perFileResults: [
               { path: "/repo/src/applied.ts", op: "update" },
               { path: "/repo/src/failed.ts", op: "update", isError: true },
+              { path: "b.ts", rejected: "No match", diff: "", oldText: "initial", newText: "initial" },
             ],
           },
         } as unknown as ToolResultMapperEvent,
