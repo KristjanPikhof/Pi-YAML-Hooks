@@ -244,6 +244,36 @@ const runtimeCases: RuntimeCase[] = [
     },
   },
   {
+    name: "only an approved confirmation runs the rest of its hook after a write or at idle",
+    run: async () => {
+      for (const event of ["tool.after.write", "session.idle"]) {
+        for (const answer of ["yes", "no", "error", "missing"]) {
+          const { host } = createFakeHost()
+          const order: string[] = []
+          const { hooks, errors } = parseHooksFile("hooks.yaml", JSON.stringify({ hooks: [
+            { event, actions: [{ confirm: { message: "Proceed?" } }, { bash: "protected" }] },
+            { event, actions: [{ bash: "independent" }] },
+          ] }))
+          if (errors.length) return { ok: false, detail: errors[0].message }
+          const runtime = createHooksRuntime({
+            ...host,
+            confirm: answer === "missing" ? undefined : () => {
+              if (answer === "error") throw new Error("unavailable")
+              return answer === "yes"
+            },
+            runBash: request => { order.push(request.command); return host.runBash(request) },
+          }, { directory: "/tmp", hooks })
+          await runtime["tool.execute.after"]({ tool: "write", sessionID: "s1", callID: "c", args: { path: "a" } })
+          await runtime.event({ event: { type: "session.idle", properties: { sessionID: "s1" } } })
+          if (order.join() !== (answer === "yes" ? "protected,independent" : "independent")) {
+            return { ok: false, detail: JSON.stringify({ event, answer, order }) }
+          }
+        }
+      }
+      return { ok: true }
+    },
+  },
+  {
     name: "runtime dispatches notify with text + level",
     run: async () => {
       const { host, records } = createFakeHost()
