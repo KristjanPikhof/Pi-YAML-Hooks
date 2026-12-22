@@ -58,7 +58,7 @@ hooks:
           '
 ```
 
-Exit code `2` blocks the call. The pattern checks a literal command at the start of the input. It can miss aliases, compound commands and other shell syntax. Test guards with [sample JSON](../examples/pre-tool-developer-guards/README.md#test-without-running-a-command) so a missed match cannot run a destructive command.
+Exit code `2` blocks that call even if you omit `action: stop`. The agent can still run `pwd` afterward. The pattern checks a literal command at the start of the input. It can miss aliases, compound commands and other shell syntax. Test guards with [sample JSON](../examples/pre-tool-developer-guards/README.md#test-without-running-a-command) so a missed match cannot run a destructive command.
 
 ## Rewrite a read path
 
@@ -161,7 +161,7 @@ hooks:
       - notify: "Child session idle"
 ```
 
-Finish a turn in the original session, then in a linked fork. Expect a status entry in the original and a notification in the fork. For guards that should apply to every session, use `all` or omit `scope`. See [how Pi and OMP identify child sessions](./hooks-reference.md#session-scope).
+Finish a turn in the original session, then in a linked fork. Expect a status entry in the original and a notification in the fork. For guards that should apply to every session, use `all` or omit `scope`. A Bash hook with `runIn: main` still runs in the fork. Use `scope: main` to skip it there. See [how Pi and OMP identify child sessions](./hooks-reference.md#session-scope).
 
 ## Replace a global hook in one project
 

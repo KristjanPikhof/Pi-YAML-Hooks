@@ -37,7 +37,7 @@ The `event` and `actions` fields are not required on `{ override: id, disable: t
 
 ## Session scope
 
-For a guard that should apply everywhere, omit `scope` or use `all`. Each process must load the extension and trust the project hooks. `scope` filters events. `runIn: main` is only valid for Bash actions and leaves the process and session unchanged.
+For a guard that should apply everywhere, omit `scope` or use `all`. Each process must load the extension and trust the project hooks. Use `scope: main` to exclude linked children. The legacy `runIn: main` setting works only with Bash actions. A child hook still runs in the current process with the child's `PI_SESSION_ID`.
 
 | Source of the event | Matching scope besides `all` |
 |---|---|
@@ -60,7 +60,7 @@ Pi links to a parent session file. OMP can also store the parent's ID. If the on
 | `file.changed` | After a recognized file mutation | Runs before `tool.after.*` and `tool.after.<name>` for that result |
 | `session.created` | At startup or a new session | Starting a CLI on a saved session counts as startup. In-session resume and fork signals are excluded. |
 | `session.idle` | After the turn settles with no queued continuation | Collected file changes are available here |
-| `session.deleted` | During shutdown or session switch | Best-effort and deduplicated |
+| `session.deleted` | When leaving a session, including a successful fork | Best effort, once per departure |
 
 For a successful `write`, the order is `tool.before.*`, `tool.before.write`, `file.changed`, `tool.after.*`, then `tool.after.write`. Overlapping calls keep that order for each result. A blocked call may have no result. A failed call can still produce `tool.after.*` without any changed files.
 
@@ -95,11 +95,13 @@ For custom tools named `multiedit`, `patch`, or `apply_patch`, the extension use
 
 Pi before `0.80.4` and OMP before `18.21.0` can still report a busy session during the final `agent_end`. On these versions, the extension treats a normal assistant stop with no queued messages as idle. Errors can trigger retries, so they do not count as a normal stop.
 
-OMP can pause a turn while it waits for a background task. The extension skips those pauses. For subagents that OMP identifies, it uses the final `agent_end` because OMP skips `session_stop`.
+If you cancel a turn after writing `a.ts`, idle runs once with `a.ts`. The next turn starts with an empty list. A background pause or pending retry in OMP does not end the turn. For subagents that OMP identifies, it uses the final `agent_end` because OMP skips `session_stop`.
 
 The runtime collects changes until idle. When turns overlap, idle hooks for the same session run in order so the next hook can read the remaining changes. Before cleanup on shutdown or a switch, the extension waits up to 1.5 seconds for pending idle hooks. OMP 19.8.8 and 19.8.9 allow two seconds for shutdown handlers. The host can interrupt longer actions.
 
-`session.deleted` means the host is leaving a session. The saved session may still exist. Pi runs cleanup on shutdown, including when a switch goes ahead. OMP runs it after a successful switch or on shutdown. Cancelling a switch leaves the session active. If you resume it and leave again, cleanup runs again. A host-supplied reason appears in debug logs only; hooks cannot filter on it.
+`session.deleted` runs when the host leaves a session. The saved session may still exist. A successful fork or branch cleans up the parent once. Cancelling the transition keeps the parent active. If you resume the parent and leave again, it gets another cleanup. Quitting the child cleans up the child.
+
+Pi can run cleanup when reloading extensions. OMP can refresh hook files in place. Neither a reload nor an in-session fork triggers `session.created`. A host-supplied reason appears only in debug logs and cannot be used as a filter.
 
 Use `bash:` for cleanup work. The extension skips `tool:` follow-ups on `session.deleted` because the session is closing. A late tool result can still trigger `file.changed` and `tool.after.*` for the original session. Its changes stay out of the next idle event when you resume.
 
@@ -235,7 +237,7 @@ hooks:
       - bash: "./scripts/check-command.sh"
 ```
 
-`action: stop` still requires a blocking result. A successful script allows the tool to proceed. See the [guard example](./examples.md#block-a-destructive-command) for a complete command.
+Exit `2` blocks only this call, with or without `action: stop`. The agent can try another call in the same turn. Existing hooks can keep `action: stop`. A successful script still allows the tool to proceed. See the [guard example](./examples.md#block-a-destructive-command) for a complete command.
 
 ## Rewriting tool arguments
 
