@@ -24,9 +24,9 @@ Usage:
   bash scripts/smoke/pi-runtime-smoke.sh --automated
   bash scripts/smoke/pi-runtime-smoke.sh [--manual] [smoke-directory]
 
---automated packs the package, installs it through Pi's native package/settings
-flow in an isolated HOME, drives RPC and PTY sessions, asserts runtime evidence,
-and removes all temporary state. Manual mode prepares an isolated project and a
+--automated packs and installs through Pi in an isolated HOME. Pi 1.x runs RPC
+and PTY checks. Set PI_TARGET_VERSION to a matching 0.x CLI on PATH for a
+print-mode lifecycle, fork and resume check. Manual mode prepares a project and a
 checklist without modifying the real Pi configuration.
 EOF
     exit 0
@@ -726,6 +726,9 @@ NODE
   ) > "$list_out" 2>&1
   assert_contains "$list_out" "$package_source"
   local installed_package="$agent_dir/npm/node_modules/pi-yaml-hooks"
+  if [[ "$PI_TARGET_VERSION" == 0.* && ! -d "$installed_package" ]]; then
+    installed_package="$smoke_root/npm-prefix/lib/node_modules/pi-yaml-hooks"
+  fi
   assert_dir "$installed_package"
   assert_file "$installed_package/package.json"
   local installed_name
@@ -809,7 +812,31 @@ NODE
   [[ "$tui_version" == "$PI_TARGET_VERSION" ]] || fail "pi-tui version mismatch: actual=$tui_version expected=$PI_TARGET_VERSION"
   [[ "$node_version" == v* ]] || fail "Node version is not exact"
 
-  if [[ "$pi_version" == "$CURRENT_PI_VERSION" ]]; then
+  check_isolation() {
+    real_home_after="$(snapshot_pi_mutation_surfaces "$real_home")"
+    [[ "$real_home_before" == "$real_home_after" ]] || fail "real HOME Pi mutation surfaces changed"
+    checkout_snapshot_after="$(snapshot_checkout_build_surfaces "$ROOT_DIR")"
+    [[ "$checkout_snapshot_before" == "$checkout_snapshot_after" ]] || fail "checkout package/dist surfaces changed during Pi smoke"
+  }
+
+  if [[ "$pi_version" == 0.* ]]; then
+    # These CLIs compare the settings version literally during offline
+    # discovery. Point only the temporary profile at the verified install.
+    node --input-type=module - "$agent_dir/settings.json" "$installed_version" <<'NODE'
+import fs from "node:fs";
+const [file, version] = process.argv.slice(2);
+const settings = JSON.parse(fs.readFileSync(file, "utf8"));
+settings.packages = [`npm:pi-yaml-hooks@${version}`];
+fs.writeFileSync(file, JSON.stringify(settings));
+NODE
+    env "${isolated_env[@]}" node "$ROOT_DIR/scripts/smoke/tool-turn.mjs" pi "$smoke_root" "$agent_dir" --lifecycle-only
+    check_isolation
+    cleanup
+    trap - EXIT INT TERM
+    [[ ! -e "$smoke_root" ]] || fail "temporary smoke root remains after cleanup: $smoke_root"
+    printf 'PASS: Pi %s native install, print-mode lifecycle, fork, resume and cleanup; RPC and TUI excluded\n' "$pi_version"
+    return
+  elif [[ "$pi_version" == "$CURRENT_PI_VERSION" ]]; then
     env "${isolated_env[@]}" node "$ROOT_DIR/scripts/smoke/tool-turn.mjs" pi "$smoke_root" "$agent_dir"
   fi
 
@@ -1076,10 +1103,7 @@ NODE
     [[ ! -e "$inactive_dir/settings.json" ]] || fail "settings leaked into $inactive_dir"
   done
 
-  real_home_after="$(snapshot_pi_mutation_surfaces "$real_home")"
-  [[ "$real_home_before" == "$real_home_after" ]] || fail "real HOME Pi mutation surfaces changed"
-  checkout_snapshot_after="$(snapshot_checkout_build_surfaces "$ROOT_DIR")"
-  [[ "$checkout_snapshot_before" == "$checkout_snapshot_after" ]] || fail "checkout package/dist surfaces changed during Pi smoke"
+  check_isolation
 
   pass_count=$((pass_count + 1))
   printf 'A23P PASS — packed artifact installed by native Pi package/settings flow; package=%s@%s sha256=%s source=%s installed=%s\n' "$packed_name" "$packed_version" "$artifact_sha256" "$package_source" "$installed_package"

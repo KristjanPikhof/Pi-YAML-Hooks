@@ -7,22 +7,23 @@ import { createServer } from "node:http"
 import path from "node:path"
 import { promisify } from "node:util"
 
-const [host, root, agentDir] = process.argv.slice(2)
+const [host, root, agentDir, mode] = process.argv.slice(2)
 assert.ok(host === "pi" || host === "omp")
 assert.equal(path.resolve(process.env.HOME), path.resolve(root, "home"))
 assert.ok(path.resolve(agentDir).startsWith(`${path.resolve(root)}/`))
 const isPi = host === "pi"
+const lifecycleOnly = mode === "--lifecycle-only"
 const cwd = path.join(root, "tool-turn")
 const config = path.join(cwd, `.${host}`, "hook")
 const models = path.join(agentDir, isPi ? "models.json" : "models.yml")
 const target = isPi ? "@types/会議　メモ.ts" : "@types/generated.ts"
-const edited = "@types/space test.ts"
+const edited = lifecycleOnly ? "sample.txt" : "@types/space test.ts"
 mkdirSync(config, { recursive: true })
 mkdirSync(path.join(cwd, "@types"))
 writeFileSync(path.join(cwd, edited), "initial\n")
 
 const record = { bash: `printf '%s\\n' "$(cat)" >> events.ndjson` }
-const hooks = [
+const lifecycle = [
   ...["session.created", "session.deleted", "tool.before.*", "tool.after.*"].map(event => ({ event, actions: [record] })),
   // Force overlap with OMP print-mode shutdown. Deletion must follow idle.
   { event: "session.idle", actions: [{ bash: "sleep 0.1" }, record] },
@@ -31,6 +32,9 @@ const hooks = [
     actions: [{ bash: `printf '%s\\t%s\\t%s\\t%s\\n' ${scope} "$PI_SESSION_FILE" "$PI_PROVIDER" "$PI_MODEL" >> sessions.tsv` }],
   })),
   { event: "user.prompt.submit", actions: [{ bash: "echo same-turn-context" }] },
+]
+const hooks = lifecycleOnly ? lifecycle : [
+  ...lifecycle,
   { event: "tool.before.write", action: "modify", actions: [{ bash: `echo '{"tool_args":{"path":"${target}"}}'` }] },
   { event: "tool.before.bash", action: "stop", actions: [{ bash: "if grep -q 'touch blocked'; then echo blocked-by-hook >&2; exit 2; fi" }] },
   { event: "tool.before.grep", actions: [{ confirm: { message: "Allow search?" } }] },
@@ -45,7 +49,7 @@ writeFileSync(path.join(config, "hooks.yaml"), JSON.stringify({ hooks }))
 const edit = path => isPi
   ? { path, edits: [{ oldText: "initial", newText: "edited" }] }
   : { input: `@@:open ${path}\n@@:find\ninitial\n@@:rep\nedited` }
-const calls = [
+const calls = lifecycleOnly ? [["read", { path: edited }]] : [
   ["write", { path: "requested.ts", content: "written\n" }],
   ["bash", { command: "touch blocked" }],
   ["grep", { pattern: "written", path: target }],
@@ -119,10 +123,15 @@ try {
   await runTurn()
   assert.ok(requests.length > calls.length, `Only ${requests.length} model requests`)
   assert.ok(requests[0].includes("same-turn-context"), "prompt context missing")
-  assert.ok(requests[2].includes("blocked-by-hook"), "bash guard did not block")
-  assert.ok(requests[3].includes("Blocked by user via confirm action"), "headless confirmation did not deny")
-  assert.ok(requests.at(-1).includes("follow-up-marker"), "tool follow-up missing")
   rows = readFileSync(path.join(cwd, "events.ndjson"), "utf8").trim().split("\n").map(JSON.parse)
+  if (lifecycleOnly) {
+    assert.ok(requests[1].includes("initial"), "read did not return the fixture")
+    assert.deepEqual(rows.map(row => row.event), ["session.created", "tool.before.*", "tool.after.*", "session.idle", "session.deleted"])
+  } else {
+    assert.ok(requests[2].includes("blocked-by-hook"), "bash guard did not block")
+    assert.ok(requests[3].includes("Blocked by user via confirm action"), "headless confirmation did not deny")
+    assert.ok(requests.at(-1).includes("follow-up-marker"), "tool follow-up missing")
+  }
 
   // The model returns only text on subsequent turns. Reopen the fork in a
   // fresh process so the child check cannot rely on cached parent state.
@@ -158,6 +167,10 @@ try {
   unlinkSync(models)
 }
 
+if (lifecycleOnly) {
+  console.log(`${host} lifecycle: ${rows.map(row => row.event).join(" -> ")}; prompt, fork and resume verified`)
+  process.exit(0)
+}
 for (const name of ["requested.ts", "blocked", "wrong-scope", "@types/missing.ts"]) assert.ok(!existsSync(path.join(cwd, name)), name)
 assert.ok(existsSync(path.join(cwd, "async-ran")), "async hook did not run")
 assert.ok(existsSync(path.join(cwd, "@types/shell.ts")), "allowed bash did not run")
