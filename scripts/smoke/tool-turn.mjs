@@ -23,7 +23,9 @@ writeFileSync(path.join(cwd, edited), "initial\n")
 
 const record = { bash: `printf '%s\\n' "$(cat)" >> events.ndjson` }
 const hooks = [
-  ...["session.created", "session.idle", "session.deleted", "tool.before.*", "tool.after.*"].map(event => ({ event, actions: [record] })),
+  ...["session.created", "session.deleted", "tool.before.*", "tool.after.*"].map(event => ({ event, actions: [record] })),
+  // Force overlap with OMP print-mode shutdown. Deletion must follow idle.
+  { event: "session.idle", actions: [{ bash: "sleep 0.1" }, record] },
   ...["main", "child"].map(scope => ({
     event: "session.idle", scope,
     actions: [{ bash: `printf '%s\\t%s\\t%s\\t%s\\n' ${scope} "$PI_SESSION_FILE" "$PI_PROVIDER" "$PI_MODEL" >> sessions.tsv` }],
@@ -53,12 +55,24 @@ const calls = [
   ["edit", edit("@types/missing.ts")],
 ]
 const requests = []
+let testingTask = false
+function taskCall({ messages, tools }) {
+  // OMP can make extra model requests for task titles. Only answer the
+  // specific user messages on turns that have tools.
+  const last = messages.at(-1)
+  if (!tools || last.role !== "user") return
+  const content = JSON.stringify(last.content)
+  if (content.includes("Check hook behavior")) {
+    return ["task", { context: "Smoke test", tasks: [{ task: "Read the fixture", solutionSpace: target }] }]
+  }
+  if (content.includes("Read the fixture")) return ["read", { path: target }]
+}
 const server = createServer(async (req, res) => {
   if (!req.url.endsWith("/chat/completions")) return res.writeHead(404).end()
   let body = ""
   req.setEncoding("utf8")
   for await (const chunk of req) body += chunk
-  const call = calls[requests.length]
+  const call = testingTask ? taskCall(JSON.parse(body)) : calls[requests.length]
   requests.push(body)
   const id = `smoke-${requests.length}`
   const delta = call ? {
@@ -82,7 +96,7 @@ async function runTurn(...sessionArgs) {
   const args = isPi ? ["--provider", "smoke", "--model", "smoke-model"] : ["--no-title", "--no-lsp", "--model", "smoke/smoke-model"]
   const run = promisify(execFile)(host, [
     "--offline", "--session-dir", path.join(root, "tool-sessions"), ...sessionArgs, "--no-context-files",
-    "--tools", "write,read,bash,edit,grep", ...args, "-p", "Check hook behavior",
+    "--tools", testingTask ? "read,task" : "write,read,bash,edit,grep", ...args, "-p", "Check hook behavior",
   ], {
     cwd, timeout: 60000,
     env: {
@@ -120,6 +134,22 @@ try {
     ["child", fork, "smoke", "smoke-model"],
     ["child", fork, "smoke", "smoke-model"],
   ])
+
+  if (!isPi) {
+    // Without a session file only OMP's per-event agent identity distinguishes
+    // a task from its parent. The task also has no session_stop event.
+    testingTask = true
+    const events = ["session.created", "user.prompt.submit", "tool.before.read", "tool.after.read", "session.idle", "session.deleted"]
+    const scoped = ["main", "child"].flatMap(scope => events.map(event => ({
+      event, scope, actions: [{ bash: `echo ${event} >> ${scope}.log` }],
+    })))
+    writeFileSync(path.join(config, "hooks.yaml"), JSON.stringify({ hooks: scoped }))
+    await runTurn("--no-session")
+    const trace = scope => readFileSync(path.join(cwd, `${scope}.log`), "utf8").trim().split("\n")
+    assert.deepEqual(trace("child"), events)
+    assert.deepEqual(trace("main"), events.filter(event => !event.startsWith("tool.")))
+    console.log("omp task: parent and subagent scopes verified without session files")
+  }
 } finally {
   server.closeAllConnections()
   server.close()

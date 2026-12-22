@@ -57,6 +57,7 @@ class FakeOmpHarness {
   readonly messageRenderers = new Map<string, unknown>()
   readonly autocompleteProviders: AutocompleteProviderFactory[] = []
   sessionId = "session-1"
+  agent?: { kind: "main" | "sub"; depth: number }
   hasUI = true
   exposeAutocomplete = true
   confirmResult = true
@@ -111,6 +112,7 @@ class FakeOmpHarness {
     }
     return {
       cwd: this.projectDir,
+      agent: this.agent,
       hasUI: this.hasUI,
       ui: this.hasUI
         ? {
@@ -768,6 +770,50 @@ const cases: Case[] = [
           ? { ok: true }
           : { ok: false, detail: JSON.stringify({ notifications: harness.notifications, reasons }) }
       }),
+  },
+  {
+    name: "OMP subagent events use child scope without a session file, including terminal idle",
+    run: () => withSandbox(async ({ projectDir, defaultAgentDir }) => {
+      const events = ["session.created", "tool.before.write", "file.changed", "tool.after.write", "session.idle", "session.deleted"]
+      const hooks = events.flatMap(event => ["main", "child", "all"].map(scope => ({
+        event, scope, actions: [{ notify: `${scope}:${event}` }],
+      })))
+      writeOmpProjectHooks(projectDir, JSON.stringify({ hooks }))
+      writeTrust(defaultAgentDir, projectDir)
+      const harness = new FakeOmpHarness(projectDir, defaultAgentDir)
+      harness.agent = { kind: "sub", depth: 1 }
+      harness.register()
+      await harness.sessionStart()
+      await harness.agentStart()
+      await harness.toolCall("write", "sub-write", { path: "test.ts" })
+      await harness.toolResult("write", "sub-write", { path: "test.ts" })
+      await harness.emit("agent_end", { type: "agent_end", willContinue: true })
+      const earlyIdle = harness.notifications.some(message => message.endsWith("session.idle"))
+      await harness.agentEnd()
+      await harness.agentEnd()
+      await harness.sessionShutdown("quit")
+      const expected = events.flatMap(event => [`child:${event}`, `all:${event}`])
+      return !earlyIdle && harness.notifications.join() === expected.join()
+        ? { ok: true } : { ok: false, detail: JSON.stringify({ earlyIdle, notifications: harness.notifications }) }
+    }),
+  },
+  {
+    name: "OMP depth-zero subagent calls do not change the main session's cached scope",
+    run: () => withSandbox(async ({ projectDir, defaultAgentDir }) => {
+      writeOmpProjectHooks(projectDir, `hooks:
+  - { event: tool.before.read, scope: main, actions: [{ notify: main }] }
+  - { event: tool.before.read, scope: child, actions: [{ notify: child }] }
+`)
+      writeTrust(defaultAgentDir, projectDir)
+      const harness = new FakeOmpHarness(projectDir, defaultAgentDir)
+      harness.register()
+      for (const [index, kind] of (["main", "sub", "main"] as const).entries()) {
+        harness.agent = { kind, depth: 0 }
+        await harness.toolCall("read", `read-${index}`)
+      }
+      const actual = harness.notifications.join()
+      return actual === "main,child,main" ? { ok: true } : { ok: false, detail: actual }
+    }),
   },
   {
     name: "OMP shutdown waits for an in-flight idle hook before session.deleted",

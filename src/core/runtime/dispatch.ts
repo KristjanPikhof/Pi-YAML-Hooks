@@ -542,7 +542,12 @@ async function shouldRunHook(
   const pathMatchContext = context.pathMatchContext ?? buildPathMatchContext(projectDir, context)
   const changedPaths = pathMatchContext.changedPaths
 
-  if (!(await state.evaluateScope(sessionID, hook.scope, (currentSessionID) => resolveParentSessionID(host, currentSessionID)))) {
+  // An advisor can send events on the main session's runner. Its identity
+  // applies to this event only and must never enter the session lineage cache.
+  const matchesScope = context.sessionMetadata?.isSubagent
+    ? hook.scope !== "main"
+    : await state.evaluateScope(sessionID, hook.scope, (currentSessionID) => resolveParentSessionID(host, currentSessionID))
+  if (!matchesScope) {
     return {
       matched: false,
       reason: "scope_mismatch",

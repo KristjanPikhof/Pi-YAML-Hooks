@@ -28,9 +28,6 @@ const TOOL_ACTION_ADVISORY =
 const RUN_IN_MAIN_NON_BASH_ERROR =
   "runIn: main is only supported for bash actions on PI. Remove runIn or switch to bash."
 
-const SCOPE_CHILD_ADVISORY =
-  "scope: child filters via session ancestry (parentSession). Fires only in child sessions."
-
 // Include optional built-ins: hook validation and completion can run before
 // the host activates a tool. Custom names remain valid on either host.
 export const HOST_TOOL_NAMES: Readonly<Record<UnsupportedDiagnosticsHost, readonly string[]>> = {
@@ -106,14 +103,12 @@ export function diagnoseRunInMainNonBash(hook: HookConfig): string[] {
   return errors
 }
 
-/**
- * scope: child → advisory. Only fires in child sessions via parentSession check.
- */
-export function diagnoseScopeChild(hook: HookConfig): string[] {
-  if (hook.scope === "child") {
-    return [prefixWithSource(hook, SCOPE_CHILD_ADVISORY)]
-  }
-  return []
+export function diagnoseScopeChild(hook: HookConfig, host: UnsupportedDiagnosticsHost = "pi"): string[] {
+  if (hook.scope !== "child") return []
+  const message = host === "omp"
+    ? "scope: child matches linked sessions and events OMP identifies as subagent events."
+    : "scope: child filters via session ancestry. A separate Pi process without a parent link matches main."
+  return [prefixWithSource(hook, message)]
 }
 
 /**
@@ -189,7 +184,7 @@ export function collectUnsupportedDiagnostics(
       }
 
       advisories.push(...diagnoseToolActions(hook))
-      advisories.push(...diagnoseScopeChild(hook))
+      advisories.push(...diagnoseScopeChild(hook, host))
       advisories.push(...diagnoseUnsupportedToolNameEvents(hook, host))
     }
   }

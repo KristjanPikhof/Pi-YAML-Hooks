@@ -19,6 +19,8 @@ export interface BashSessionMetadata {
   readonly provider?: string
   readonly reasoningLevel?: string
   readonly sessionFile?: string
+  /** Event-local identity for scope checks. A subagent can share the main session ID. */
+  readonly isSubagent?: boolean
 }
 
 export interface BashExecutionRequest {

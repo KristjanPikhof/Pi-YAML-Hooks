@@ -214,9 +214,8 @@ export function installSessionLifecycleHandlers(
       let timer: ReturnType<typeof setTimeout> | undefined;
       const deadline = new Promise<void>((resolve) => { timer = setTimeout(resolve, OMP_IDLE_DRAIN_MS); });
       try {
-        await Promise.race([idle, deadline]);
-      } catch (error) {
-        reportDispatchFailure(logger, { cwd: ctx.cwd, event: "session.idle", sessionId }, error);
+        // The agent_end handler reports failures. Cleanup still has to run.
+        await Promise.race([idle.catch(() => {}), deadline]);
       } finally {
         clearTimeout(timer);
       }

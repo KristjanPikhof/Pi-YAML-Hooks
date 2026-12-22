@@ -47,7 +47,7 @@ import {
 } from "./runtime-registry.js";
 import { installSessionLifecycleHandlers } from "./session-lifecycle.js";
 import { getRootSessionId } from "./session-lineage.js";
-import { captureSessionMetadata } from "./session-metadata.js";
+import { captureSessionMetadata, isOmpSubagent } from "./session-metadata.js";
 import { registerUserBashInterception } from "./user-bash.js";
 
 /**
@@ -199,7 +199,7 @@ export function registerAdapter(
   // Pi <=0.79 is idle at agent_end. Pi >=0.80 emits agent_settled only after
   // retries, compaction, and queued continuations are exhausted. OMP 17 can
   // emit agent_end on retry and continuation paths before the session has
-  // genuinely stopped, so only its session_stop event is an idle candidate.
+  // genuinely stopped, so top-level OMP sessions must first emit session_stop.
   let sessionIdleDispatched = false;
   let sessionIdleGeneration = 0;
   const pendingOmpIdle = new Map<string, Promise<void>>();
@@ -225,11 +225,17 @@ export function registerAdapter(
 
     rememberContext(ctx.cwd, ctx);
     sessionIdleDispatched = true;
+    let pending: Promise<void> | undefined;
     try {
       const runtime = getRuntimeFor(ctx.cwd);
-      await runtime.event(buildSessionIdleEvent(sessionId, sessionMetadata));
+      pending = runtime.event(buildSessionIdleEvent(sessionId, sessionMetadata));
+      // OMP can start shutdown without awaiting agent_end handlers.
+      if (hostKind === "omp") pendingOmpIdle.set(sessionId, pending);
+      await pending;
     } catch (error) {
       reportDispatchFailure(logger, { cwd: ctx.cwd, event: "session.idle", sessionId }, error);
+    } finally {
+      if (pending && pendingOmpIdle.get(sessionId) === pending) pendingOmpIdle.delete(sessionId);
     }
   };
 
@@ -251,17 +257,10 @@ export function registerAdapter(
       if ("willContinue" in event && event.willContinue === true) return;
       const candidate = idleCandidate;
       idleCandidate = undefined;
-      if (!candidate) return;
-
-      // OMP can start shutdown without awaiting agent_end handlers.
-      const { sessionId, generation } = candidate;
-      const pending = dispatchSessionIdle(ctx, sessionId, generation);
-      pendingOmpIdle.set(sessionId, pending);
-      try {
-        await pending;
-      } finally {
-        if (pendingOmpIdle.get(sessionId) === pending) pendingOmpIdle.delete(sessionId);
-      }
+      // OMP skips session_stop for subagents. Their terminal agent_end still
+      // goes through the idle, pending-message and duplicate checks above.
+      if (!candidate && !isOmpSubagent(ctx)) return;
+      await dispatchSessionIdle(ctx, candidate?.sessionId, candidate?.generation);
     });
   } else {
     pi.on("agent_end", async (_event, ctx: ExtensionContext): Promise<void> => {

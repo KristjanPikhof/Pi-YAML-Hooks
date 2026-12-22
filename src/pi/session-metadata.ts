@@ -4,6 +4,11 @@ import type { ExtensionContext as OmpContext } from "@oh-my-pi/pi-coding-agent"
 import type { BashSessionMetadata } from "../core/bash-types.js"
 import type { HookHostKind } from "../core/host-profile.js"
 
+// Older OMP SDKs omit agent. Depth alone misses advisors and /tan clones.
+export function isOmpSubagent(ctx: PiContext | OmpContext): boolean {
+  return (ctx as { agent?: { kind?: string } }).agent?.kind === "sub"
+}
+
 /** Copy live host values before an async hook or session switch can change them. */
 export function captureSessionMetadata(
   ctx: PiContext | OmpContext,
@@ -20,5 +25,6 @@ export function captureSessionMetadata(
     ...(model ? { model: model.id, provider: model.provider } : {}),
     ...(reasoningLevel ? { reasoningLevel } : {}),
     ...(sessionFile ? { sessionFile } : {}),
+    ...(hostKind === "omp" && isOmpSubagent(ctx) ? { isSubagent: true } : {}),
   })
 }
