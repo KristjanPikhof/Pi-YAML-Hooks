@@ -38,14 +38,19 @@ test("guard checks both sides of moves and all members of mixed calls", () => {
     { input: "*** Begin Patch\n*** Update File: ok\n*** Move to: secrets/a\n*** End Patch" },
     { input: "*** Update File: .env\n*** Move to: ok" },
     { input: "[ok#A0B1]\nMV .env" },
+    { input: '[ok#1234]\nMV "a b/.env"' },
+    { input: '[".env"#1234]\nMV ok' },
+    { input: "*** Begin Patch\n*** Add File: ok\n+x\n  *** Delete File: .env\n*** End Patch" },
     { input: "[.env#A0B1]\nMV ok" },
   ]) assert.equal(guard(args).status, 2)
+  assert.equal(guard({ input: "*** Update File: ok\n@@\n *** Delete File: .env" }).status, 0)
   assert.equal(guard({ path: "old", edits: [{ rename: "new" }] }).status, 0)
   assert.equal(guard({ input: "@@:open ok\n@@:find\nx\n@@:rep\nMV .env\n*** Move to: .env" }).status, 0)
 })
 
 test("unknown targets warn once without exposing the payload or bypassing known blocks", async () => {
   for (const args of [
+    { input: "[ok#1234]\nMV" }, { input: "*** Update File: ok\n*** Move to:" },
     { input: "private-body" }, { input: "@@:open src/a\n@@:open" },
     { edits: [{ path: "ok" }, {}] }, { _pi_hooks_tool_args_truncated: true },
   ]) {

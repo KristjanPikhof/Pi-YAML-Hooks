@@ -56,13 +56,21 @@ function checkPaths(entry) {
 function checkScript(input) {
   // A sloppy replacement can contain literal patch and hashline headers.
   const sloppy = input.trimStart().startsWith("@@:open")
+  let inUpdate = false
   for (const line of input.split(/\r?\n/)) {
     if (line.startsWith("@@:open ")) checkTarget(openPath(line.slice(8).trim()))
     if (/^@@:open\s*$/.test(line)) incomplete = true
     if (sloppy) continue
-    const patch = /^(?:\*\*\* (?:(?:Add|Update|Delete|Edit) File:|Move to:)|MV) (.*)$/.exec(line)
-    const hashline = /^\[(.+)#[a-fA-F0-9]{4}\]$/.exec(line)
-    if (patch || hashline) checkTarget((patch ?? hashline)[1].trim())
+    // Indented rows inside an update are context, not file headers.
+    const patch = /^([ \t]*)\*\*\* (Add|Update|Delete|Edit) File:(.*)$/.exec(line)
+    if (patch && !(inUpdate && patch[1])) {
+      inUpdate = patch[2] === "Update"
+      checkTarget(patch[3].trim())
+    }
+    const move = /^(?:\*\*\* Move to:|MV)(?:\s+(.*))?$/.exec(line)
+    const hashline = /^\[(?:(.+)#[a-fA-F0-9]{4}|([^#]+))\]$/.exec(line)
+    if (move) checkTarget(openPath((move[1] ?? "").trim()))
+    if (hashline) checkTarget(openPath((hashline[1] ?? hashline[2]).trim()))
   }
 }
 
