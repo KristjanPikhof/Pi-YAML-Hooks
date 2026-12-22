@@ -7,6 +7,7 @@ import { getPiHooksLogger } from "../logger.js"
 import {
   executeAction,
   logHookFailure,
+  resolveParentSessionID,
 } from "./actions.js"
 import {
   enqueueAsyncHook,
@@ -19,7 +20,6 @@ import {
   evaluatePathConditions,
   type GlobMatcher,
 } from "./path-filter.js"
-import { resolveParentSessionID } from "./actions.js"
 import type {
   HookExecutionResult,
   HookMatchDecision,
@@ -41,105 +41,21 @@ type DispatchQueue = Map<string, Promise<HookExecutionResult>>
 
 export async function dispatchToolHooks(
   hooks: HookMap,
-  state: SessionStateStore,
-  host: HostAdapter,
-  projectDir: string,
-  runBashHook: ExecuteBashHook,
-  dispatchStates: DispatchQueue,
-  actionRecursionGuards: AsyncLocalStorage<Set<string>>,
-  asyncQueues: Map<string, AsyncQueueState>,
-  warnedAsyncStopSources: Set<string>,
   phase: "before" | "after",
   toolName: string,
-  sessionID: string,
-  context: RuntimeActionContext,
-  globMatcher: GlobMatcher = defaultGlobMatcher,
+  dispatch: (hooks: HookMap, event: HookEvent) => Promise<HookExecutionResult>,
 ): Promise<HookExecutionResult> {
-  const wildcardResult = await dispatchHooks(
-    hooks,
-    state,
-    host,
-    projectDir,
-    runBashHook,
-    `tool.${phase}.*`,
-    sessionID,
-    context,
-    { canBlock: phase === "before" },
-    dispatchStates,
-    actionRecursionGuards,
-    asyncQueues,
-    warnedAsyncStopSources,
-    globMatcher,
-  )
-  if (wildcardResult.blocked) {
-    return wildcardResult
-  }
+  const wildcard = await dispatch(hooks, `tool.${phase}.*`)
+  if (wildcard.blocked) return wildcard
 
-  // P1-14 fix: when a tool has multiple alias names (e.g. apply_patch resolves
-  // to ["patch", "apply_patch"]), dispatching against each alias key fires
-  // every hook bucket independently. A hook registered under `tool.after.patch`
-  // and another under `tool.after.apply_patch` would both run for a single
-  // apply_patch call even though they describe the same logical event.
-  // Dedupe HookConfig instances across alias buckets by reference identity
-  // and dispatch the union once under the canonical alias name (the last
-  // entry in `resolvedNames`, which is the normalized form returned by
-  // `normalizeMutationToolName`). Single-alias tools keep the original
-  // single-pass behaviour.
-  const mutationNames = getMutationToolHookNames(toolName);
-  const resolvedNames = mutationNames.length > 0 ? mutationNames : [toolName];
-  let dispatchMap = hooks
-  let dispatchNames = resolvedNames
-  if (resolvedNames.length > 1) {
-    const canonicalName = resolvedNames[resolvedNames.length - 1]
-    const canonicalEvent = `tool.${phase}.${canonicalName}` as HookEvent
-    dispatchMap = new Map([[canonicalEvent, collectUniqueHooksAcrossAliases(hooks, phase, resolvedNames)]])
-    dispatchNames = [canonicalName]
-  }
+  const aliases = getMutationToolHookNames(toolName)
+  const event: HookEvent = `tool.${phase}.${aliases.at(-1) ?? toolName}`
+  if (aliases.length < 2) return dispatch(hooks, event)
 
-  for (const resolvedToolName of dispatchNames) {
-    const result = await dispatchHooks(
-      dispatchMap,
-      state,
-      host,
-      projectDir,
-      runBashHook,
-      `tool.${phase}.${resolvedToolName}`,
-      sessionID,
-      context,
-      { canBlock: phase === "before" },
-      dispatchStates,
-      actionRecursionGuards,
-      asyncQueues,
-      warnedAsyncStopSources,
-      globMatcher,
-    )
-
-    if (result.blocked) {
-      return result
-    }
-  }
-
-  return { blocked: false }
-}
-
-function collectUniqueHooksAcrossAliases(
-  hooks: HookMap,
-  phase: "before" | "after",
-  aliasNames: readonly string[],
-): HookConfig[] {
-  const seen = new Set<HookConfig>()
-  const out: HookConfig[] = []
-  for (const aliasName of aliasNames) {
-    const eventKey = `tool.${phase}.${aliasName}` as HookEvent
-    const bucket = hooks.get(eventKey)
-    if (!bucket) continue
-    for (const hook of bucket) {
-      if (seen.has(hook)) continue
-      seen.add(hook)
-      out.push(hook)
-    }
-  }
-  return out
+  // Both patch aliases share one queue. Preserve alias order and run a hook
+  // registered under both names only once, by object identity.
+  const combined = new Set(aliases.flatMap(name => hooks.get(`tool.${phase}.${name}`) ?? []))
+  return dispatch(new Map([[event, [...combined]]]), event)
 }
 
 export async function dispatchHooks(
@@ -158,8 +74,8 @@ export async function dispatchHooks(
   warnedAsyncStopSources: Set<string>,
   globMatcher: GlobMatcher = defaultGlobMatcher,
 ): Promise<HookExecutionResult> {
-  const eventHooks = hooks.get(event)
-  if (!eventHooks || eventHooks.length === 0) {
+  const eventHooks = hooks.get(event) ?? []
+  if (eventHooks.length === 0) {
     getPiHooksLogger().debug("dispatch_skip", "No hooks registered for event.", {
       cwd: projectDir,
       event,
@@ -175,8 +91,6 @@ export async function dispatchHooks(
     sessionId: sessionID,
     details: { hookCount: eventHooks.length, files: context.files, changes: summarizeChanges(context.changes ?? []) },
   })
-
-  const hooksForEvent = eventHooks
 
   const dispatchKey = `${event}:${sessionID}`
   const previous = dispatchStates.get(dispatchKey)
@@ -196,7 +110,8 @@ export async function dispatchHooks(
 
   async function run(): Promise<HookExecutionResult> {
     const additionalContext: string[] = []
-    for (const hook of hooksForEvent) {
+    const actionContext = prepareRuntimeActionContext(projectDir, context)
+    for (const hook of eventHooks) {
       const result = await executeHook(
         hook,
         state,
@@ -204,7 +119,7 @@ export async function dispatchHooks(
         projectDir,
         runBashHook,
         sessionID,
-        prepareRuntimeActionContext(projectDir, context),
+        actionContext,
         options,
         actionRecursionGuards,
         asyncQueues,

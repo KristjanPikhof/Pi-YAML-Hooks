@@ -243,11 +243,6 @@ export function createHooksRuntime(host: HostAdapter, options: CreateHooksRuntim
   const boundGlobMatcher: GlobMatcher = (filePath, pattern) =>
     getGlobMatcher(globMatcherCache, pattern)(filePath)
 
-  // Bind the per-runtime mutable state into invokers so the entry-point
-  // handlers below can call dispatch with just the per-event arguments.
-  // This is a pure refactor of the cascade-style call sites in the original
-  // factory — every call still flows through the same exported
-  // `dispatchHooks` / `dispatchToolHooks` functions in `runtime/dispatch.ts`.
   const invokeDispatchHooks = (
     activeHooks: HookMap,
     event: HookEvent,
@@ -279,22 +274,8 @@ export function createHooksRuntime(host: HostAdapter, options: CreateHooksRuntim
     sessionID: string,
     context: RuntimeActionContext,
   ): Promise<HookExecutionResult> =>
-    dispatchToolHooks(
-      activeHooks,
-      state,
-      host,
-      projectDir,
-      runBashHook,
-      dispatchStates,
-      actionRecursionGuards,
-      asyncQueues,
-      warnedAsyncStopSources,
-      phase,
-      toolName,
-      sessionID,
-      context,
-      boundGlobMatcher,
-    )
+    dispatchToolHooks(activeHooks, phase, toolName, (selected, event) =>
+      invokeDispatchHooks(selected, event, sessionID, context, { canBlock: phase === "before" }))
 
   function refreshHooks(): HookMap {
     if (options.hooks && !shouldReloadDiscoveredHooks) {
