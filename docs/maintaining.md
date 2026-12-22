@@ -22,7 +22,7 @@ Each row pins the coding agent and TUI to the same exact version. The matrix run
 | Host | Exact versions | Native CLI coverage in the matrix |
 |---|---|---|
 | Pi | `0.74.0`, `0.79.3`, `0.80.10`, `0.84.1`, `0.85.1`, `0.86.1`, `1.10.0`, `1.11.0` | Run the Pi smoke separately |
-| OMP | `17.0.1`, `17.2.12`, `18.2.6`, `19.6.0`, `19.8.8` | The matrix runs the OMP smoke on each row |
+| OMP | `17.0.1`, `17.2.12`, `18.2.6`, `19.6.0`, `19.8.8`, `19.8.9` | The matrix runs the OMP smoke on each row |
 
 Keep both early Pi rows (`0.74.0` and `0.79.3`). A passing row covers that pair only. To preview the plan without installing packages, then run it:
 
@@ -35,11 +35,11 @@ The scripts use temporary copies and isolated home and npm directories. They che
 
 ## Runtime smokes
 
-Put the target CLIs on `PATH`. The Pi check needs Python 3 and defaults to Pi `1.11.0`. The OMP check needs `tmux` and defaults to OMP `19.8.8` with Bun `>=1.4.4`. Leave the checkout and `dist/` unchanged while the scripts check for unintended writes.
+The Pi check needs Python 3 and defaults to Pi `1.11.0`. The OMP check needs `tmux` and defaults to OMP `19.8.9` with Bun `>=1.4.4`. Use the CLIs from `npm ci` to keep your global installations unchanged. Leave the checkout and `dist/` unchanged during the checks.
 
 ```bash
-bash scripts/smoke/pi-runtime-smoke.sh --automated
-bash scripts/smoke/omp-runtime-smoke.sh
+PATH="$PWD/node_modules/.bin:$PATH" bash scripts/smoke/pi-runtime-smoke.sh --automated
+PATH="$PWD/node_modules/.bin:$PATH" bash scripts/smoke/omp-runtime-smoke.sh
 ```
 
 Both scripts install the packed extension through the host's package manager. At the default versions they exercise config and trust paths, commands, diagnostics, RPC and headless behavior, terminal completion, opt-in human Bash interception, logs and cleanup.
@@ -50,7 +50,7 @@ Both scripts install the packed extension through the host's package manager. At
 - Files on disk against `file.changed` and `session.idle`, including path filters and a failed edit. OMP also previews a two-file AST edit and applies it through Bash.
 - [Session scope](./hooks-reference.md#session-scope) and metadata in a parent, fork and resumed fork. OMP also runs a `task` with `--no-session`.
 
-Pi 1.11 also checks `--agent-dir` precedence and `--no-builtin-tools`. The OMP matrix sets `OMP_EXPECTED_VERSION` for each installed CLI and checks terminal completion without linking a Pi TUI package.
+Pi 1.11 also checks `--agent-dir` precedence and `--no-builtin-tools`. The OMP matrix sets `OMP_EXPECTED_VERSION` for each installed CLI and checks terminal completion without linking a Pi TUI package. Both OMP 19.8.8 and 19.8.9 run the scripted tool turns.
 
 ### Older Pi releases
 

@@ -5,9 +5,9 @@ Agent contract for `pi-yaml-hooks`. Facts only; tutorials in `docs/`.
 ## Facts
 
 - Runtime: one `pi-yaml-hooks` package with native Pi and OMP extension entries. Type-only `pi-yaml-hooks/types` exports `HookConfig`, `HookEvent`, `BashHookContext`, `BashSessionMetadata`, `SessionDeletedReason`; smoke: `src/public-types-smoke.test.ts`.
-- Package engine: Node `>=22.19.0`; macOS/Linux only (`src/pi/register-adapter.ts` guards win32). OMP `19.8.8` requires Bun `>=1.4.4`; runtime smokes verified with Bun `1.4.5`.
+- Package engine: Node `>=22.19.0`; macOS/Linux only (`src/pi/register-adapter.ts` guards win32). OMP `19.8.9` requires Bun `>=1.4.4`; runtime smokes verified with Bun `1.4.5`.
 - Pi host peers: `@earendil-works/pi-coding-agent` + `@earendil-works/pi-tui` as optional `*`; dev-pinned at `1.11.0`. Exact SDK rows: `0.74.0`, `0.79.3`, `0.80.10`, `0.84.1`, `0.85.1`, `0.86.1`, `1.10.0`, `1.11.0`. Keep `0.74.0`/`0.79.3` as the supported floor. Native smoke target: `1.11.0`, including `--agent-dir` and `--no-builtin-tools`.
-- OMP host peers: `@oh-my-pi/pi-coding-agent` + `@oh-my-pi/pi-tui` as optional `*`; dev-pinned at `19.8.8`. Exact compile and runtime rows: `17.0.1`, `17.2.12`, `18.2.6`, `19.6.0`, `19.8.8`.
+- OMP host peers: `@oh-my-pi/pi-coding-agent` + `@oh-my-pi/pi-tui` as optional `*`; dev-pinned at `19.8.9`. Exact compile and runtime rows: `17.0.1`, `17.2.12`, `18.2.6`, `19.6.0`, `19.8.8`, `19.8.9`.
 - No direct `@mariozechner/*` host deps. Transitive `@mariozechner/clipboard` may appear under Pi SDK packages in `package-lock.json`.
 - `package-lock.json` is canonical; no bun.lock.
 

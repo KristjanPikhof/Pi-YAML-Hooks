@@ -97,7 +97,7 @@ Pi before `0.80.4` and OMP before `18.21.0` can still report a busy session duri
 
 OMP can pause a turn while it waits for a background task. The extension skips those pauses. For subagents that OMP identifies, it uses the final `agent_end` because OMP skips `session_stop`.
 
-The runtime collects changes until idle. When turns overlap, idle hooks for the same session run in order so the next hook can read the remaining changes. Before cleanup on shutdown or a switch, the extension waits up to 1.5 seconds for pending idle hooks. OMP 19.8.8 allows two seconds for shutdown handlers. The host can interrupt longer actions.
+The runtime collects changes until idle. When turns overlap, idle hooks for the same session run in order so the next hook can read the remaining changes. Before cleanup on shutdown or a switch, the extension waits up to 1.5 seconds for pending idle hooks. OMP 19.8.8 and 19.8.9 allow two seconds for shutdown handlers. The host can interrupt longer actions.
 
 `session.deleted` means the host is leaving a session. The saved session may still exist. Duplicate switch and shutdown signals normally trigger cleanup once. A host-supplied reason appears in debug logs only; hooks cannot filter on it.
 

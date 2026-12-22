@@ -4,7 +4,7 @@ Use the same YAML hooks in [Pi](https://github.com/earendil-works/pi) and [Oh My
 
 ## Try an idle notification
 
-Choose your host. You need macOS or Linux, Node.js 22.19.0 or later, and `bash` on `PATH`. OMP 19.8.8 also requires Bun 1.4.4 or later.
+Choose your host. You need macOS or Linux, Node.js 22.19.0 or later, and `bash` on `PATH`. OMP 19.8.9 also requires Bun 1.4.4 or later.
 
 | Host | Install | Create this file |
 |---|---|---|
