@@ -150,7 +150,8 @@ const handleTool: ActionHandler = async ({
   }
 
   try {
-    const targetSessionID = await resolveActionSessionID(state, host, sessionID, runIn)
+    // An async cleanup can run after the same session has been reopened.
+    const targetSessionID = event === "session.deleted" ? undefined : await resolveActionSessionID(state, host, sessionID, runIn)
     if (!targetSessionID) {
       logger.warn("action_result", "Tool action skipped because target session is unavailable.", {
         cwd: projectDir,

@@ -8,6 +8,19 @@ interface Case {
 
 const cases: Case[] = [
   {
+    name: "scoped cleanup and late results leave a closed session inactive until it resumes",
+    run: async () => {
+      const store = new SessionStateStore()
+      store.deleteSession("fork")
+      const child = await store.evaluateScope("fork", "child", async id => id === "fork" ? "parent" : null)
+      if (!child || !store.isDeleted("fork")) return { ok: false, detail: "scope revived the fork" }
+      store.addFileChanges("fork", [{ operation: "modify", path: "late.ts" }])
+      if (!store.isDeleted("fork")) return { ok: false, detail: "late result revived the fork" }
+      store.rememberSession("fork")
+      return { ok: !store.isDeleted("fork") && store.getFileChanges("fork").length === 0 }
+    },
+  },
+  {
     name: "P1-5: pendingToolCalls cap evicts oldest entries past 1000",
     run: () => {
       const store = new SessionStateStore()

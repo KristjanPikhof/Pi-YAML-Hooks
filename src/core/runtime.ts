@@ -273,9 +273,13 @@ export function createHooksRuntime(host: HostAdapter, options: CreateHooksRuntim
     toolName: string,
     sessionID: string,
     context: RuntimeActionContext,
-  ): Promise<HookExecutionResult> =>
-    dispatchToolHooks(activeHooks, phase, toolName, (selected, event) =>
+  ): Promise<HookExecutionResult> => {
+    // Resuming a session doesn't emit session.created. A new call is live;
+    // a late result can still belong to a session the host has left.
+    if (phase === "before") state.rememberSession(sessionID)
+    return dispatchToolHooks(activeHooks, phase, toolName, (selected, event) =>
       invokeDispatchHooks(selected, event, sessionID, context, { canBlock: phase === "before" }))
+  }
 
   function refreshHooks(): HookMap {
     if (options.hooks && !shouldReloadDiscoveredHooks) {
@@ -343,6 +347,7 @@ export function createHooksRuntime(host: HostAdapter, options: CreateHooksRuntim
 
   return {
     "user.prompt.submit": async (input: UserPromptSubmitInput): Promise<UserPromptSubmitOutput> => {
+      state.rememberSession(input.sessionID)
       const synchronousBashBudget = createSynchronousBashBudget()
       const activeHooks = refreshHooks()
       const promptBytes = Buffer.byteLength(input.prompt, "utf8")
@@ -540,13 +545,9 @@ export function createHooksRuntime(host: HostAdapter, options: CreateHooksRuntim
           return
         }
 
-        // P1-3 fix: when `parentID` is omitted (the PI adapter no longer
-        // forwards `header.parentSession`, which was a file path rather than
-        // a session ID), seed the SessionRecord without a parentID so the
-        // runtime defers lineage resolution to `host.getRootSessionId`. When
-        // a host does provide a parentID, honour it as-is.
+        // Without an explicit parent ID the host resolves ancestry on demand.
         const parentID = pickString(info?.parentID)
-        state.rememberSession(sessionID, parentID === undefined ? undefined : parentID)
+        state.rememberSession(sessionID, parentID)
         logger.debug("dispatch_start", "Dispatching session.created hooks.", {
           cwd: projectDir,
           event: "session.created",
@@ -564,14 +565,8 @@ export function createHooksRuntime(host: HostAdapter, options: CreateHooksRuntim
           return
         }
 
-        state.rememberSession(sessionID, pickString(info?.parentID) ?? undefined)
         state.deleteSession(sessionID)
-        // P1-4 fix: surface the `reason` PI emits on session_shutdown /
-        // session_before_switch (e.g. "quit", "reload", "new", "resume",
-        // "fork") in dispatch telemetry so operators can tell graceful
-        // shutdowns apart from /new|/resume|/fork transitions. The reason
-        // travels with the envelope but is otherwise advisory; hook
-        // matching is unaffected.
+        // The host's reason is advisory and only appears in telemetry.
         const deletedReason = pickString(properties.reason)
         logger.debug("dispatch_start", "Dispatching session.deleted hooks.", {
           cwd: projectDir,

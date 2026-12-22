@@ -215,6 +215,7 @@ class FakePiHarness {
   }
 
   async sessionBeforeSwitch(reason?: "new" | "resume"): Promise<void> {
+    if (this.hostKind === "pi" && !this.handlers.has("session_before_switch")) return
     await this.emit("session_before_switch", reason ? { type: "session_before_switch", reason } : {})
   }
 
@@ -572,8 +573,7 @@ const cases: Case[] = [
       const first = harness.agentEnd()
       await turn("second.ts")
       const second = harness.agentEnd()
-      if (host === "pi") await harness.sessionBeforeSwitch("new")
-      else await harness.sessionShutdown("quit")
+      await harness.sessionShutdown(host === "pi" ? "new" : "quit")
       const actual = harness.notifications.join()
       await Promise.all([first, second])
       return actual === "first,second,deleted" ? { ok: true } : { ok: false, detail: actual }
@@ -770,8 +770,8 @@ const cases: Case[] = [
           : { ok: false, detail: `notifications=${JSON.stringify(harness.notifications)}` }
       }),
   },
-  {
-    name: "OMP session.deleted preserves reasons and deduplicates switch shutdown pairs",
+  ...(["pi", "omp"] as const).map(host => ({
+    name: `${host} session.deleted uses the confirmed shutdown reason and runs once`,
     run: async () =>
       await withIsolatedProject(true, async (projectDir) => {
         writeProjectHooks(
@@ -788,9 +788,11 @@ const cases: Case[] = [
         process.env.PI_YAML_HOOKS_DEBUG = "1"
         process.env.PI_YAML_HOOKS_LOG_FILE = logFile
         try {
-          const harness = new FakePiHarness(projectDir, "session-1", "omp")
+          const harness = new FakePiHarness(projectDir, "session-1", host)
           harness.register()
-          await harness.sessionBeforeSwitch("new")
+          await harness.sessionBeforeSwitch("resume")
+          assert.deepEqual(harness.notifications, [], "a switch can still be cancelled")
+          await harness.sessionShutdown("new")
           await harness.sessionShutdown("new")
           harness.replaceSession("session-2")
           await harness.sessionShutdown("quit")
@@ -821,7 +823,7 @@ const cases: Case[] = [
           else process.env.PI_YAML_HOOKS_LOG_FILE = previousLogFile
         }
       }),
-  },
+  })),
   {
     name: "OMP cancelled before_switch defers deletion until a successful session_switch",
     run: async () =>
@@ -1498,61 +1500,40 @@ const cases: Case[] = [
       }),
   },
   {
-    name: "session.deleted cleanup runs once across before_switch and shutdown",
-    run: async () =>
-      await withIsolatedProject(true, async (projectDir) => {
-        writeProjectHooks(
-          projectDir,
-          `hooks:
-  - event: session.deleted
-    actions:
-      - notify: "deleted"
-`,
-        )
-
-        const harness = new FakePiHarness(projectDir)
-        harness.register()
-        await harness.sessionBeforeSwitch()
-        await harness.sessionShutdown()
-
-        const expected = JSON.stringify(["deleted"])
-        return JSON.stringify(harness.notifications) === expected
-          ? { ok: true }
-          : { ok: false, detail: `notifications=${JSON.stringify(harness.notifications)}` }
-      }),
+    name: "OMP resumes follow-ups and runs cleanup again after an immediate switch back",
+    run: () => withIsolatedProject(true, async projectDir => {
+      writeProjectHooks(projectDir, `hooks:
+  - { event: session.deleted, actions: [{ notify: deleted }] }
+  - { event: tool.before.read, actions: [{ tool: { name: read } }] }
+`)
+      const harness = new FakePiHarness(projectDir, "one", "omp")
+      harness.register()
+      for (const id of ["two", "one"]) {
+        await harness.sessionBeforeSwitch("resume")
+        harness.replaceSession(id)
+        await harness.sessionSwitch("resume")
+      }
+      await harness.toolCall("read", "resumed-read", { path: "test.ts" })
+      assert.equal(harness.userMessages.length, 1)
+      await harness.sessionShutdown("quit")
+      assert.deepEqual(harness.notifications, ["deleted", "deleted", "deleted"])
+      return { ok: true }
+    }),
   },
-  {
-    // P1-4: PI's session_shutdown/session_before_switch carry a `reason`
-    // field. The adapter must pass it through to hooks intact (we verify
-    // by firing each event with a representative reason and confirming
-    // the cleanup hook still runs exactly once).
-    name: "session.deleted forwards PI's reason for shutdown and before_switch",
-    run: async () =>
-      await withIsolatedProject(true, async (projectDir) => {
-        writeProjectHooks(
-          projectDir,
-          `hooks:
-  - event: session.deleted
-    actions:
-      - notify: "deleted-with-reason"
-`,
-        )
-
-        const harness = new FakePiHarness(projectDir)
-        harness.register()
-        // session_before_switch fires first with reason="new" (PI emits this
-        // when /new replaces the session); session_shutdown follows with
-        // reason="new" — the dedupe in markSessionDeleted means only the
-        // first reaches the runtime.
-        await harness.sessionBeforeSwitch("new")
-        await harness.sessionShutdown("new")
-
-        const ok = harness.notifications.length === 1 && harness.notifications[0] === "deleted-with-reason"
-        return ok
-          ? { ok: true }
-          : { ok: false, detail: `notifications=${JSON.stringify(harness.notifications)}` }
-      }),
-  },
+  ...(["pi", "omp"] as const).map(host => ({
+    name: `${host} scoped cleanup cannot send a follow-up to a closing session`,
+    run: () => withIsolatedProject(true, async projectDir => {
+      writeProjectHooks(projectDir, `hooks:
+  - { event: session.deleted, scope: main, actions: [{ notify: closing }, { tool: { name: read } }] }
+`)
+      const harness = new FakePiHarness(projectDir, "closing", host)
+      harness.register()
+      await harness.sessionShutdown("quit")
+      assert.deepEqual(harness.notifications, ["closing"])
+      assert.deepEqual(harness.userMessages, [])
+      return { ok: true }
+    }),
+  })),
   {
     name: "opt-in user_bash interception blocks destructive commands via pre-bash hooks",
     run: async () =>
