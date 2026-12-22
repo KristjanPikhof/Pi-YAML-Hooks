@@ -133,7 +133,10 @@ export function installSessionLifecycleHandlers(
       const idle = pendingIdle.get(sessionId);
       if (idle) await waitForIdle(idle);
       const runtime = getRuntimeFor(cwd);
-      await runtime.event(buildSessionDeletedEvent(sessionId, reason, sessionMetadata));
+      await runtime.event({
+        ...buildSessionDeletedEvent(sessionId, reason, sessionMetadata),
+        liveTransition: ["new", "resume", "fork", "branch", "reload"].includes(reason ?? ""),
+      });
     } catch (error) {
       reportDispatchFailure(
         logger,
@@ -148,7 +151,7 @@ export function installSessionLifecycleHandlers(
     }
   };
 
-  const dispatchSessionCreated = async (ctx: ExtensionContext): Promise<void> => {
+  const dispatchSessionCreated = async (ctx: ExtensionContext, liveTransition: boolean): Promise<void> => {
     rememberContext(ctx.cwd, ctx);
     const sessionId = safeGetSessionId(ctx.sessionManager);
     if (!sessionId) return;
@@ -160,7 +163,7 @@ export function installSessionLifecycleHandlers(
 
     try {
       const runtime = getRuntimeFor(ctx.cwd);
-      await runtime.event(buildSessionCreatedEvent(sessionId, sessionMetadata));
+      await runtime.event({ ...buildSessionCreatedEvent(sessionId, sessionMetadata), liveTransition });
     } catch (error) {
       reportDispatchFailure(logger, { cwd: ctx.cwd, event: "session.created", sessionId }, error);
     }
@@ -188,7 +191,7 @@ export function installSessionLifecycleHandlers(
       if (sessionId) lastLifecycleHandledOmpSessionId = sessionId;
       return;
     }
-    await dispatchSessionCreated(ctx);
+    await dispatchSessionCreated(ctx, reason === "new");
   });
 
   if (hostKind === "omp") {
@@ -227,7 +230,7 @@ export function installSessionLifecycleHandlers(
       lastDeletedSessionId = undefined;
       const reason = extractReason(event);
       if (reason === "new") {
-        await dispatchSessionCreated(ctx);
+        await dispatchSessionCreated(ctx, true);
         return;
       }
 

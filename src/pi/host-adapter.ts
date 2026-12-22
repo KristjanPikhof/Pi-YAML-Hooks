@@ -189,26 +189,28 @@ export function createHostAdapter(
         throw new Error(`ui.notify failed: ${message}`);
       }
     },
-    confirm: async (request: { title?: string; message: string; timeout?: number }): Promise<boolean> => {
+    confirm: async (request): Promise<boolean> => {
       const ctx = getContext();
+      const rpc = (ctx as { mode?: unknown } | undefined)?.mode === "rpc";
+      // Pi binds before attaching RPC input. Neither host can answer after EOF.
+      if (rpc && !request.liveTransition &&
+          (request.event === "session.deleted" || (!isOmp && request.event === "session.created"))) {
+        console.warn(`[pi-yaml-hooks] Cannot confirm ${request.event} at this RPC boundary. Skipping the rest of this hook.`);
+        return false;
+      }
       if (!ctx?.hasUI || typeof ctx.ui?.confirm !== "function") {
+        const autoApprove = !rpc && !ctx?.hasUI && process.env.PI_YAML_HOOKS_CONFIRM_AUTO_APPROVE === "1" &&
+          (!request.event || request.event.startsWith("tool.before."));
         if (!warnedNoConfirm) {
-          // eslint-disable-next-line no-console
-          console.warn(
-            "[pi-yaml-hooks] confirm action denied: PI UI surface unavailable for this context. " +
-              "confirm: hooks fail closed in headless mode so destructive operations are not silently auto-approved. " +
-              "Set PI_YAML_HOOKS_CONFIRM_AUTO_APPROVE=1 to override.",
-          );
-          logger.warn("host_confirm", "confirm action denied because PI UI surface is unavailable.", {
+          const outcome = autoApprove ? "auto-approved by headless opt-in" : "denied";
+          console.warn(`[pi-yaml-hooks] Confirmation ${outcome}. No usable confirmation UI.`);
+          logger.warn("host_confirm", "No usable confirmation UI.", {
             cwd: projectDir,
-            details: { autoApprove: process.env.PI_YAML_HOOKS_CONFIRM_AUTO_APPROVE === "1" },
+            details: { autoApprove },
           });
           warnedNoConfirm = true;
         }
-        // P1 #5 fix: fail closed in headless mode. Returning false routes
-        // through the runtime's block path for pre-tool hooks. Operators who
-        // explicitly want to keep the old behavior can opt back in.
-        return process.env.PI_YAML_HOOKS_CONFIRM_AUTO_APPROVE === "1";
+        return autoApprove;
       }
       try {
         const title = request.title ?? "Confirm";

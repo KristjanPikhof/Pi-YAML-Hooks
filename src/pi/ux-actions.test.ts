@@ -274,6 +274,37 @@ const runtimeCases: RuntimeCase[] = [
     },
   },
   {
+    name: "RPC skips unreachable dialogs but keeps OMP startup and live transitions",
+    run: async () => {
+      const previous = process.env.PI_YAML_HOOKS_CONFIRM_AUTO_APPROVE
+      try {
+        process.env.PI_YAML_HOOKS_CONFIRM_AUTO_APPROVE = "1"
+        for (const kind of ["pi", "omp"] as const) {
+          __resetHookHostProfileForTests()
+          configureHookHostProfile({ kind, agentDir: "/tmp/agent" })
+          let calls = 0
+          const ctx = { mode: "rpc", hasUI: true, ui: { confirm: () => { calls++; return true } } }
+          const host = createHostAdapter({} as never, "/tmp", () => undefined, () => ctx as never)
+          const ask = (event: "session.created" | "session.deleted" | "tool.before.write", liveTransition = false) =>
+            host.confirm!({ message: "Proceed?", event, liveTransition })
+          if (await ask("session.created") !== (kind === "omp") || await ask("session.deleted") ||
+              calls !== Number(kind === "omp")) return { ok: false, detail: kind + " boundary" }
+          if (!await ask("session.created", true) || !await ask("session.deleted", true) ||
+              !await ask("tool.before.write")) return { ok: false, detail: kind + " live" }
+          ctx.hasUI = false
+          if (await ask("tool.before.write")) return { ok: false, detail: kind + " broken RPC" }
+          ctx.mode = "print"
+          if (!await ask("tool.before.write")) return { ok: false, detail: kind + " headless opt-in" }
+        }
+        return { ok: true }
+      } finally {
+        if (previous === undefined) delete process.env.PI_YAML_HOOKS_CONFIRM_AUTO_APPROVE
+        else process.env.PI_YAML_HOOKS_CONFIRM_AUTO_APPROVE = previous
+        __resetHookHostProfileForTests()
+      }
+    },
+  },
+  {
     name: "runtime dispatches notify with text + level",
     run: async () => {
       const { host, records } = createFakeHost()

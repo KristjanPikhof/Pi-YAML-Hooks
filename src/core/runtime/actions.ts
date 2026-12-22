@@ -295,6 +295,8 @@ const handleConfirm: ActionHandler = async ({
       const approved = remainingBudget === 0
         ? false
         : await host.confirm({
+            event,
+            liveTransition: context.liveTransition,
             ...(action.confirm.title !== undefined ? { title: action.confirm.title } : {}),
             message: action.confirm.message,
             ...(remainingBudget === undefined ? {} : { timeout: remainingBudget }),
