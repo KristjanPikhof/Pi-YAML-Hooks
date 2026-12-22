@@ -8,6 +8,7 @@
  * re-exported through `./adapter.ts` so existing import sites continue to work.
  */
 
+import type { Readable } from "node:stream";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 
 import { executeBashHook } from "../core/bash-executor.js";
@@ -33,6 +34,7 @@ export type ReadonlySessionManager = ExtensionContext["sessionManager"];
 
 export interface HostAdapterOptions {
   readonly capabilities?: HostCapabilities;
+  readonly rpcInput?: Readable;
   readonly scheduleDeadline?: (callback: () => void, delayMs: number) => () => void;
 }
 
@@ -224,7 +226,8 @@ export function createHostAdapter(
         );
         let approved: boolean;
         if (!isOmp) {
-          approved = await ctx.ui.confirm(title, request.message);
+          const ask = () => ctx.ui.confirm(title, request.message);
+          approved = rpc ? await confirmWhileConnected(options.rpcInput ?? process.stdin, ask) : await ask();
         } else if (ompTimeout <= 0) {
           approved = false;
         } else {
@@ -299,6 +302,22 @@ export function createHostAdapter(
       }
     },
   };
+}
+
+// Pi waits for pending handlers before session_shutdown. Its two-argument
+// dialog may still be waiting for input after the RPC client goes away.
+async function confirmWhileConnected(input: Readable, ask: () => Promise<boolean>): Promise<boolean> {
+  if (input.readableEnded || input.destroyed) return false;
+  let disconnected!: () => void;
+  const closed = new Promise<boolean>(resolve => { disconnected = () => resolve(false); });
+  input.once("end", disconnected);
+  input.once("close", disconnected);
+  try {
+    return await Promise.race([ask(), closed]);
+  } finally {
+    input.off("end", disconnected);
+    input.off("close", disconnected);
+  }
 }
 
 async function confirmOmpWithDeadline(

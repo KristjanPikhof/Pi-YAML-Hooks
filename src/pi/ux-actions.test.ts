@@ -13,6 +13,7 @@
  *   npx --yes tsx src/pi/ux-actions.test.ts
  */
 
+import { PassThrough } from "node:stream"
 import {
   __resetHookHostProfileForTests,
   configureHookHostProfile,
@@ -271,6 +272,21 @@ const runtimeCases: RuntimeCase[] = [
         }
       }
       return { ok: true }
+    },
+  },
+  {
+    name: "Pi RPC disconnect denies an existing dialog and prevents a fresh idle dialog",
+    run: async () => {
+      const input = new PassThrough()
+      let dialogs = 0
+      const confirm = () => { dialogs++; return new Promise<boolean>(() => {}) }
+      const host = createHostAdapter({} as never, "/tmp", () => undefined,
+        () => ({ mode: "rpc", hasUI: true, ui: { confirm } }) as never, { rpcInput: input })
+      const before = host.confirm!({ message: "Proceed?", event: "tool.before.write" })
+      input.destroy()
+      const denied = await Promise.race([before, new Promise(resolve => setImmediate(resolve))])
+      const idle = await host.confirm!({ message: "Continue?", event: "session.idle" })
+      return { ok: denied === false && !idle && dialogs === 1 && !input.listenerCount("end") && !input.listenerCount("close") }
     },
   },
   {
