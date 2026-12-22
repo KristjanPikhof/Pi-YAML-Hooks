@@ -24,6 +24,42 @@ const MUTATION_ARG_KEYS = [
 
 const cases: Case[] = [
   {
+    name: "Pi reports the spelling it edited, including literal @, Unicode spaces and local file URLs",
+    run: () => {
+      for (const [requested, applied, expected] of [
+        ["@types/space　test.ts", "@types/space test.ts", "@types/space test.ts"],
+        ["@types/会議　メモ.ts", "@types/会議　メモ.ts", "@types/会議　メモ.ts"],
+        ["file:///repo/a%E3%80%80b.ts", "file:///repo/a%20b.ts", "/repo/a b.ts"],
+      ]) {
+        const input = { path: requested, edits: [{ oldText: "old", newText: "new" }] };
+        const details = { diff: "-1 old\n+1 new", patch: `--- ${applied}\n+++ ${applied}\n@@ -1 +1 @@\n-old\n+new\n` };
+        const mapped = mapToolResultToAfterInput({ toolName: "edit", input, details } as unknown as ToolResultMapperEvent, "pi");
+        const paths = getToolAffectedPaths(mapped.tool, mapped.args ?? {});
+        if (paths.length !== 1 || paths[0] !== expected || input.path !== requested || mapped.args?.edits !== input.edits) {
+          return { ok: false, detail: JSON.stringify({ requested, expected, paths, input }) };
+        }
+      }
+      return { ok: true };
+    },
+  },
+  {
+    name: "Pi local file URL writes produce filesystem paths; failed edits without details produce none",
+    run: () => {
+      for (const [toolName, path, isError, expected] of [
+        ["write", "file:///repo/%40types/a%20b.ts", false, ["/repo/@types/a b.ts"]],
+        ["write", "file://remote.invalid/path", false, []],
+        ["write", "file:///repo/bad%2Fname", false, []],
+        ["write", "file:///repo/failed.ts", true, []],
+        ["edit", "missing.ts", true, []],
+      ] as const) {
+        const mapped = mapToolResultToAfterInput({ toolName, input: { path }, isError } as unknown as ToolResultMapperEvent, "pi");
+        const paths = getToolAffectedPaths(mapped.tool, mapped.args ?? {});
+        if (JSON.stringify(paths) !== JSON.stringify(expected)) return { ok: false, detail: JSON.stringify({ path, paths }) };
+      }
+      return { ok: true };
+    },
+  },
+  {
     name: "all-failed OMP multi-file edit exposes no mutation paths or file.changed trigger",
     run: () => {
       const mapped = mapToolResultToAfterInput(

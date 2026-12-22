@@ -9,8 +9,10 @@
  * unchanged.
  */
 
+import { fileURLToPath } from "node:url";
 import type { ToolCallEvent, ToolResultEvent } from "@earendil-works/pi-coding-agent";
 import type { BashSessionMetadata } from "../core/bash-types.js";
+import type { HookHostKind } from "../core/host-profile.js";
 
 import type {
   ToolExecuteAfterInput,
@@ -61,19 +63,20 @@ export function mergeToolArgs(
  * `input`, while its successful result carries authoritative paths and
  * operations in `details`. Translate those details into the existing
  * direct/multi-edit argument shapes so the core path mapper can preserve
- * file.changed semantics. Pi events do not expose `details` and retain their
- * legacy input shape unchanged.
+ * file.changed semantics. Pi 1.11 reports the actual spelling of an edited
+ * path in the unified patch when it found the file under another name.
  */
 export function mapToolResultToAfterInput(
   event: ToolResultEvent,
   sessionId: string,
   sessionMetadata?: BashSessionMetadata,
+  hostKind: HookHostKind = "pi",
 ): ToolExecuteAfterInput {
   return {
     tool: event.toolName,
     sessionID: sessionId,
     callID: event.toolCallId,
-    args: normalizeToolResultArgs(event),
+    args: normalizeToolResultArgs(event, hostKind),
     ...(sessionMetadata ? { sessionMetadata } : {}),
   };
 }
@@ -89,9 +92,10 @@ type OmpEditResultDetail = {
   readonly newText?: unknown;
 };
 
-type OmpEditToolResult = ToolResultEvent & {
+type EditToolResult = ToolResultEvent & {
   readonly isError?: unknown;
   readonly details?: OmpEditResultDetail & {
+    readonly patch?: unknown;
     readonly perFileResults?: unknown;
   };
 };
@@ -105,7 +109,18 @@ type OmpWriteToolResult = ToolResultEvent & {
 
 const URI_LIKE_PATH_RE = /^[A-Za-z][A-Za-z0-9+.-]*:\/\//;
 
-function normalizeToolResultArgs(event: ToolResultEvent): Record<string, unknown> {
+function normalizePiPath(args: Record<string, unknown>, path: string): Record<string, unknown> {
+  if (path.startsWith("file://")) {
+    try {
+      path = fileURLToPath(path);
+    } catch {
+      return withAuthoritativeMutationArgs(args, { edits: [] });
+    }
+  }
+  return path === args.path ? args : { ...args, path };
+}
+
+function normalizeToolResultArgs(event: ToolResultEvent, hostKind: HookHostKind): Record<string, unknown> {
   const args = (event.input ?? {}) as Record<string, unknown>;
   if (event.toolName === "write") {
     const ompEvent = event as OmpWriteToolResult;
@@ -115,7 +130,11 @@ function normalizeToolResultArgs(event: ToolResultEvent): Record<string, unknown
       resolvedPath.trim().length > 0 &&
       !URI_LIKE_PATH_RE.test(resolvedPath)
     ) {
-      return withAuthoritativeOmpMutationArgs(args, { path: resolvedPath });
+      return withAuthoritativeMutationArgs(args, { path: resolvedPath });
+    }
+
+    if (hostKind === "pi" && !ompEvent.isError && typeof args.path === "string" && args.path.startsWith("file://")) {
+      return normalizePiPath(args, args.path);
     }
 
     const requestedPath =
@@ -129,16 +148,15 @@ function normalizeToolResultArgs(event: ToolResultEvent): Record<string, unknown
               ? args.file
               : undefined;
     if (ompEvent.isError === true || (requestedPath !== undefined && URI_LIKE_PATH_RE.test(requestedPath))) {
-      return withAuthoritativeOmpMutationArgs(args, { edits: [] });
+      return withAuthoritativeMutationArgs(args, { edits: [] });
     }
 
     return args;
   }
   if (event.toolName !== "edit") return args;
 
-  const ompEvent = event as OmpEditToolResult;
-  const details = ompEvent.details;
-  if (!details || typeof details !== "object") return args;
+  const edit = event as EditToolResult;
+  const details = edit.details ?? {};
 
   if (Array.isArray(details.perFileResults)) {
     const edits = details.perFileResults
@@ -146,19 +164,26 @@ function normalizeToolResultArgs(event: ToolResultEvent): Record<string, unknown
       .filter((entry) => entry.isError !== true)
       .map(normalizeOmpEditDetail)
       .filter((entry): entry is Record<string, unknown> => entry !== undefined);
-    return withAuthoritativeOmpMutationArgs(args, { edits });
+    return withAuthoritativeMutationArgs(args, { edits });
   }
 
   const hasAppliedEvidence =
     (typeof details.diff === "string" && details.diff.length > 0) ||
     typeof details.oldText === "string" ||
     typeof details.newText === "string";
-  if (ompEvent.isError === true && !hasAppliedEvidence) {
-    return withAuthoritativeOmpMutationArgs(args, { edits: [] });
+  if (edit.isError === true && !hasAppliedEvidence) {
+    return withAuthoritativeMutationArgs(args, { edits: [] });
   }
 
   const normalizedDetail = normalizeOmpEditDetail(details);
-  return normalizedDetail ? { ...args, ...normalizedDetail } : args;
+  if (normalizedDetail) return { ...args, ...normalizedDetail };
+  if (hostKind === "pi" && typeof args.path === "string") {
+    // Only trust Pi's single-file patch with identical old and new names.
+    const patch = details.patch;
+    const applied = typeof patch === "string" ? /^--- ([^\r\n]+)\r?\n\+\+\+ \1\r?\n@@ /.exec(patch)?.[1] : undefined;
+    return normalizePiPath(args, applied ?? args.path);
+  }
+  return args;
 }
 
 /**
@@ -167,7 +192,7 @@ function normalizeToolResultArgs(event: ToolResultEvent): Record<string, unknown
  * successful set must also remain a non-empty args envelope (`{ edits: [] }`)
  * so the runtime neither parses the raw request nor falls back to pending args.
  */
-function withAuthoritativeOmpMutationArgs(
+function withAuthoritativeMutationArgs(
   args: Record<string, unknown>,
   authoritativeArgs: Record<string, unknown>,
 ): Record<string, unknown> {

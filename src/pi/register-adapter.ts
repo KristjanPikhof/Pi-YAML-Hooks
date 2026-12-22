@@ -178,7 +178,7 @@ export function registerAdapter(
     if (sessionId) {
       try {
         const runtime = getRuntimeFor(ctx.cwd);
-        const input = mapToolResultToAfterInput(event, sessionId, sessionMetadata);
+        const input = mapToolResultToAfterInput(event, sessionId, sessionMetadata, hostKind);
         await runtime["tool.execute.after"](input);
       } catch (error) {
         reportDispatchFailure(logger, {
