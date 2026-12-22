@@ -52,6 +52,18 @@ Both scripts install the packed extension through the host's package manager. At
 
 Pi 1.11 also checks `--agent-dir` precedence, `--no-builtin-tools` and a cancelled session switch followed by a successful one. The OMP matrix sets `OMP_EXPECTED_VERSION` for each installed CLI and checks terminal completion without linking a Pi TUI package. Both OMP 19.8.8 and 19.8.9 run the scripted tool turns.
 
+### Interactive regression checks
+
+Use a fresh home, profile, session directory and scratch project for each CLI. Launch the TUI with `--offline` and a scripted localhost provider. Use the model configuration and streaming response format in [`tool-turn.mjs`](../scripts/smoke/tool-turn.mjs). Return one tool call per request and finish with a text reply. Keep a log of requests, session IDs, events and [changed paths](./hooks-reference.md#bash-input). Repeat the OMP checks on both 19.8.8 and 19.8.9.
+
+1. On `session.created`, set a status, show a notification and request a `tool:` follow-up with a unique marker. Expect both UI messages and one marked model request. Type `/hooks-st`, press Tab and run `/hooks-status`.
+2. Add `confirm:` before and after writes. Request two writes to different files. Decline the first, approve the second and decline its after-write confirmation. The approved file and a marker from a separate hook should exist. A Bash marker after the declined confirmation should be absent.
+3. Filter an idle follow-up to the approved file. Expect one marked request and an empty path list at the next idle. Write a different file, start `sleep 30` and press Escape. Check for one idle containing just that file. Send a prompt without edits and expect an empty list.
+4. Use a guard that blocks `touch probe` and try both `!touch probe` and `!!touch probe`. With [human Bash interception](./hooks-reference.md#optional-human-bash-interception) off, each creates the file. Remove it between attempts. With interception on, neither does.
+5. Fork and send a prompt. Check for one parent cleanup and no new-session hook. Add an idle marker, run `/hooks-reload` and verify the marker on the next turn. Pi may clean up the child on reload. Quit and verify child cleanup, a normal exit and no surviving test processes.
+
+Compare with the automated RPC, print and JSON runs. Keep sanitized request markers and event order with the [test evidence](#evidence-to-keep).
+
 ### Older Pi releases
 
 Put the exact older CLI on `PATH`, check `pi --version`, then select it explicitly. For example:
