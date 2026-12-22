@@ -192,6 +192,40 @@ function createFakeHost(opts: { confirmReturn?: boolean; omitMethods?: boolean }
 
 const runtimeCases: RuntimeCase[] = [
   {
+    name: "startup skips only one-shot prompts, warns once and keeps later actions",
+    run: async () => {
+      const original = console.warn
+      try {
+        for (const kind of ["pi", "omp"] as const) {
+          __resetHookHostProfileForTests()
+          configureHookHostProfile({ kind, agentDir: "/tmp/agent" })
+          for (const mode of ["print", "json", "tui", "rpc", undefined]) {
+            const warnings: string[] = []
+            console.warn = text => warnings.push(text)
+            let sends = 0, later = 0
+            const host = createHostAdapter({ sendUserMessage: () => { sends++ } } as never, "/tmp",
+              () => ({ getSessionId: () => "s1" }) as never,
+              () => ({ mode, hasUI: true, ui: { notify: () => { later++ } } }) as never)
+            const tool = { tool: { name: "read", args: { path: "private" } } }
+            const hooks = buildHookMap([tool, { notify: "next" }], "session.created")
+            const runtime = createHooksRuntime(host, { directory: "/tmp", hooks })
+            await runtime.event({ event: { type: "session.created", properties: { info: { id: "s1" } } } })
+            const skip = mode === "print" || mode === "json"
+            if (skip) await host.sendPrompt("s1", "private", "session.created")
+            if (later !== 1 || sends !== Number(!skip) || warnings.length !== Number(skip) ||
+                (skip && (!warnings[0].includes("user.prompt.submit") || warnings[0].includes("private")))) {
+              return { ok: false, detail: JSON.stringify({ kind, mode, sends, warnings, later }) }
+            }
+          }
+        }
+        return { ok: true }
+      } finally {
+        console.warn = original
+        __resetHookHostProfileForTests()
+      }
+    },
+  },
+  {
     name: "runtime dispatches notify with text + level",
     run: async () => {
       const { host, records } = createFakeHost()

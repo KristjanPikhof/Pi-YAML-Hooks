@@ -64,6 +64,7 @@ export function createHostAdapter(
   // host's UI surface is absent (ctx.hasUI is false) or ctx has not yet been
   // captured before the first event. RPC mode can expose UI in Pi >=0.79, so
   // UI actions are capability-gated by ctx.hasUI/ctx.ui methods, not mode.
+  const warnedPromptSkips = new Set<string>();
   let warnedNoNotify = false;
   let warnedNoConfirm = false;
   let warnedNoSetStatus = false;
@@ -87,7 +88,7 @@ export function createHostAdapter(
     getRootSessionId: (sessionId: string): string => getRootSessionId(sessionId, getSessionManager(), hostKind),
     runBash: (request: BashExecutionRequest): Promise<BashHookResult> =>
       executeBashHook({ ...request, projectDir: request.projectDir || projectDir }),
-    sendPrompt: (sessionId, text) => {
+    sendPrompt: (sessionId, text, event) => {
       // sendUserMessage always targets the live session. Check before sending.
       const currentSessionId = safeGetSessionId(getSessionManager());
       if (!currentSessionId || currentSessionId !== sessionId) {
@@ -97,6 +98,15 @@ export function createHostAdapter(
         };
         logger.debug("host_send_prompt", "The current session changed before delivery.", { cwd: projectDir, sessionId, details });
         return { status: "degraded", reason: "current_session_only", details };
+      }
+
+      const mode = (getContext() as { mode?: unknown } | undefined)?.mode;
+      if ((mode === "print" || mode === "json") && event === "session.created") {
+        if (!warnedPromptSkips.has(event)) {
+          console.warn(`[pi-yaml-hooks] Skipped tool: on ${event} in ${mode} mode. Use user.prompt.submit for initial context.`);
+          warnedPromptSkips.add(event);
+        }
+        return { status: "degraded", reason: "one_shot_mode" };
       }
 
       const deliverAs = resolvePromptDelivery(hostKind, capabilities);

@@ -163,7 +163,7 @@ const handleTool: ActionHandler = async ({
     const prompt = prefix + JSON.stringify(args)
     const actionKey = `${event}:${targetSessionID}:tool:${sourceFilePath}:${JSON.stringify(action.tool)}`
     const delivery = await withActionRecursionGuard(actionRecursionGuards, actionKey, async () => {
-      const result = await host.sendPrompt(targetSessionID, prompt)
+      const result = await host.sendPrompt(targetSessionID, prompt, event)
       if (result && result.status === "pending") return result
       return normalizeHostDeliveryResult(result)
     })
@@ -175,8 +175,8 @@ const handleTool: ActionHandler = async ({
     }
     const details = {
       targetSessionID,
-      prompt: logger.enabled ? prefix + JSON.stringify(args, redactSensitiveField) : undefined,
-      args,
+      prompt: delivery.status === "accepted" && logger.enabled ? prefix + JSON.stringify(args, redactSensitiveField) : undefined,
+      args: delivery.status === "accepted" ? args : undefined,
       ...(delivery.reason ? { reason: delivery.reason } : {}),
       ...delivery.details,
     }
