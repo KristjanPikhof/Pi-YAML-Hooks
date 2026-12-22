@@ -381,6 +381,34 @@ const cases: Case[] = [
       return { ok: true }
     },
   },
+  ...["branch", "fork"].map(reason => ({
+    name: `OMP ${reason} cleans up the original session before child shutdown`,
+    run: () => withSandbox(async ({ projectDir, defaultAgentDir }) => {
+      writeOmpProjectHooks(projectDir, `hooks:
+  - event: session.deleted
+    actions:
+      - bash: echo "$PI_SESSION_ID|$PI_MODEL|$PI_SESSION_FILE" >> cleanup
+`)
+      writeTrust(defaultAgentDir, projectDir)
+      const harness = new FakeOmpHarness(projectDir, defaultAgentDir)
+      harness.modelId = "first"
+      harness.provider = "provider"
+      harness.sessionFile = "/sessions/parent.jsonl"
+      harness.register()
+      await harness.sessionStart()
+      await harness.emit("session_before_branch", { reason, entryId: "entry" })
+      harness.replaceSession("child")
+      harness.modelId = "second"
+      harness.sessionFile = "/sessions/child.jsonl"
+      await harness.emit("session_branch", { reason, previousSessionFile: "/sessions/parent.jsonl" })
+      const cleanup = () => readFileSync(path.join(projectDir, "cleanup"), "utf8").trim()
+      const parent = "session-1|first|/sessions/parent.jsonl"
+      if (cleanup() !== parent) return { ok: false, detail: cleanup() }
+      await harness.sessionShutdown("quit")
+      return cleanup() === parent + "\nchild|second|/sessions/child.jsonl"
+        ? { ok: true } : { ok: false, detail: cleanup() }
+    }),
+  })),
   {
     name: "OMP bash hooks keep old metadata through a session switch",
     run: async () =>

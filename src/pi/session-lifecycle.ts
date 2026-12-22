@@ -3,7 +3,6 @@
 import type {
   ExtensionAPI,
   ExtensionContext,
-  SessionBeforeSwitchEvent,
   SessionShutdownEvent,
   SessionStartEvent,
 } from "@earendil-works/pi-coding-agent";
@@ -195,7 +194,8 @@ export function installSessionLifecycleHandlers(
   if (hostKind === "omp") {
     // OMP replaces its manager before session_switch. Capture the old
     // metadata and ancestry now, but another extension can still cancel.
-    pi.on("session_before_switch", (event: SessionBeforeSwitchEvent, ctx: ExtensionContext) => {
+    type Transition = { reason?: unknown };
+    const captureSource = (event: Transition, ctx: ExtensionContext) => {
       rememberContext(ctx.cwd, ctx);
       const sessionId = safeGetSessionId(ctx.sessionManager);
       pendingOmpSwitch = undefined;
@@ -204,20 +204,14 @@ export function installSessionLifecycleHandlers(
       const sessionMetadata = captureSessionMetadata(ctx, hostKind, pi);
       const reason = extractReason(event);
       pendingOmpSwitch = { cwd: ctx.cwd, sessionId, sessionMetadata, ...(reason ? { reason } : {}) };
-    });
-
-    // OMP-only compatibility event; importing OMP runtime types here would
-    // break the Pi 0.74/0.79 SDK matrix this shared adapter must preserve.
-    const ompSessionEventApi = pi as unknown as {
-      on(
-        event: "session_switch",
-        handler: (event: { reason?: unknown }, ctx: ExtensionContext) => Promise<void>,
-      ): void;
     };
-    ompSessionEventApi.on("session_switch", async (event, ctx): Promise<void> => {
+
+    const completeTransition = async (event: Transition, ctx: ExtensionContext): Promise<void> => {
       rememberContext(ctx.cwd, ctx);
       const completedSwitch = pendingOmpSwitch;
       pendingOmpSwitch = undefined;
+      const sessionId = safeGetSessionId(ctx.sessionManager);
+      if (!sessionId || completedSwitch?.sessionId === sessionId) return;
       if (completedSwitch) {
         await dispatchSessionDeleted(
           completedSwitch.cwd,
@@ -236,9 +230,17 @@ export function installSessionLifecycleHandlers(
       // OMP emits session_switch after replacing its authoritative manager.
       // Mark the replacement session handled for non-new transitions so the
       // reasonless session_start that follows cannot create it accidentally.
-      const sessionId = safeGetSessionId(ctx.sessionManager);
-      if (sessionId) lastLifecycleHandledOmpSessionId = sessionId;
-    });
+      lastLifecycleHandledOmpSessionId = sessionId;
+    };
+
+    // OMP forks can bypass the switch pair. Neither pair is portable to Pi.
+    const omp = pi as unknown as {
+      on(event: string, handler: (event: Transition, ctx: ExtensionContext) => void | Promise<void>): void;
+    };
+    omp.on("session_before_switch", captureSource);
+    omp.on("session_before_branch", captureSource);
+    omp.on("session_switch", completeTransition);
+    omp.on("session_branch", completeTransition);
   }
 
   // Pi keeps the old manager alive through shutdown and only emits it
