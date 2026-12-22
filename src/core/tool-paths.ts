@@ -120,6 +120,10 @@ function pickString(...values: unknown[]): string | undefined {
   return typeof value === "string" ? value : undefined
 }
 
+export function getDirectMutationPath(args: Record<string, unknown>): string | undefined {
+  return pickString(args.filePath, args.file_path, args.path, args.file)
+}
+
 function extractEditsArrayChanges(args: Record<string, unknown>): FileChange[] {
   const editsRaw = args.edits
   if (!Array.isArray(editsRaw) || editsRaw.length === 0) {
@@ -128,7 +132,7 @@ function extractEditsArrayChanges(args: Record<string, unknown>): FileChange[] {
 
   // Top-level path is the canonical target for Pi MultiEdit. Each edit may
   // override it; OMP result normalization always supplies per-entry paths.
-  const topLevelPath = pickString(args.filePath, args.file_path, args.path, args.file)
+  const topLevelPath = getDirectMutationPath(args)
 
   const changes: FileChange[] = []
   for (const edit of editsRaw) {
@@ -148,7 +152,7 @@ function extractDirectMutationChange(
   args: Record<string, unknown>,
   fallbackPath?: string,
 ): FileChange | undefined {
-  const filePath = pickString(args.filePath, args.file_path, args.path, args.file) ?? fallbackPath
+  const filePath = getDirectMutationPath(args) ?? fallbackPath
   if (!filePath) {
     return undefined
   }

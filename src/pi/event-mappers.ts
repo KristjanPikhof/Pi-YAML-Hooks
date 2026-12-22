@@ -1,18 +1,10 @@
-/**
- * Pure helpers that translate SDK event shapes (`ToolCallEvent`,
- * `ToolResultEvent`, session lifecycle events) into the runtime's input
- * envelopes. Kept side-effect-free so they can be exercised in isolation
- * and so the dispatch handlers in `register-adapter.ts` stay focused on
- * orchestration rather than shape massaging.
- *
- * Extracted from `adapter.ts` as part of the P0/P1 refactor; behaviour is
- * unchanged.
- */
+/** Translate Pi and OMP events into host-independent runtime inputs. */
 
 import { fileURLToPath } from "node:url";
 import type { ToolCallEvent, ToolResultEvent } from "@earendil-works/pi-coding-agent";
 import type { BashSessionMetadata } from "../core/bash-types.js";
 import type { HookHostKind } from "../core/host-profile.js";
+import { getDirectMutationPath } from "../core/tool-paths.js";
 
 import type {
   ToolExecuteAfterInput,
@@ -100,7 +92,7 @@ type EditToolResult = ToolResultEvent & {
   };
 };
 
-type OmpWriteToolResult = ToolResultEvent & {
+type WriteToolResult = ToolResultEvent & {
   readonly isError?: unknown;
   readonly details?: {
     readonly resolvedPath?: unknown;
@@ -128,8 +120,8 @@ function normalizePiPath(args: Record<string, unknown>, path: string): Record<st
 function normalizeToolResultArgs(event: ToolResultEvent, hostKind: HookHostKind): Record<string, unknown> {
   const args = (event.input ?? {}) as Record<string, unknown>;
   if (event.toolName === "write") {
-    const ompEvent = event as OmpWriteToolResult;
-    const resolvedPath = ompEvent.details?.resolvedPath;
+    const write = event as WriteToolResult;
+    const resolvedPath = write.details?.resolvedPath;
     if (
       typeof resolvedPath === "string" &&
       resolvedPath.trim().length > 0 &&
@@ -138,21 +130,12 @@ function normalizeToolResultArgs(event: ToolResultEvent, hostKind: HookHostKind)
       return withAuthoritativeMutationArgs(args, { path: resolvedPath });
     }
 
-    if (hostKind === "pi" && !ompEvent.isError && typeof args.path === "string" && args.path.startsWith("file://")) {
+    if (hostKind === "pi" && !write.isError && typeof args.path === "string" && args.path.startsWith("file://")) {
       return normalizePiPath(args, args.path);
     }
 
-    const requestedPath =
-      typeof args.filePath === "string" && args.filePath.trim().length > 0
-        ? args.filePath
-        : typeof args.file_path === "string" && args.file_path.trim().length > 0
-          ? args.file_path
-          : typeof args.path === "string" && args.path.trim().length > 0
-            ? args.path
-            : typeof args.file === "string" && args.file.trim().length > 0
-              ? args.file
-              : undefined;
-    if (ompEvent.isError === true || (requestedPath !== undefined && URI_LIKE_PATH_RE.test(requestedPath))) {
+    const requestedPath = getDirectMutationPath(args);
+    if (write.isError === true || (requestedPath !== undefined && URI_LIKE_PATH_RE.test(requestedPath))) {
       return withAuthoritativeMutationArgs(args, { edits: [] });
     }
 
@@ -248,14 +231,7 @@ export function buildSessionCreatedEvent(sessionId: string, sessionMetadata?: Ba
   event: { type: "session.created"; properties: { info: { id: string } } };
   sessionMetadata?: BashSessionMetadata;
 } {
-  // P1-3 fix: do NOT forward `header.parentSession` here. PI's
-  // `parentSession` field is a FILE PATH to the parent session's JSONL
-  // file, not a session ID. Forwarding it as `parentID` poisoned the
-  // runtime's session-state with a non-id value and mis-classified
-  // scope:main|child for forked sessions. Instead, omit it and let the
-  // runtime resolve lineage lazily via `host.getRootSessionId`, which is
-  // wired up to the session-lineage helper that walks parent files
-  // correctly.
+  // parentSession may be a path. Leave ID resolution to the lineage walker.
   return {
     event: { type: "session.created", properties: { info: { id: sessionId } } },
     ...(sessionMetadata ? { sessionMetadata } : {}),
