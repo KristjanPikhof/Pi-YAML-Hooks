@@ -1,84 +1,90 @@
 # Maintaining pi-yaml-hooks
 
-This page is for release work and host-sensitive changes. Users can skip it.
+Run checks from a repository checkout with Node.js 22.19.0 or later, npm, Git and Bash. Install dependencies with `npm ci`. For a problem with an installed hook, start with [debugging hooks](./debugging-hooks.md).
 
-## Verification levels
+## Choose the checks
 
 | Change | Minimum check |
 |---|---|
-| Documentation only | Link check, example validation, `git diff --check` |
-| TypeScript source | `npm run typecheck` and focused tests |
-| Runtime or adapter behavior | `npm run test:internal` |
-| Pi SDK compatibility | `npm run compat:sdk-matrix` |
-| Host paths, manifests, lifecycle, UI, commands, or packaging | `npm run compat:host-matrix` |
-| Release candidate | Both runtime smokes and package inspection |
+| Guides or examples | Check links, run `/hooks-validate` on the examples, test one match and one non-match, then run `git diff --check` |
+| TypeScript | `npm run typecheck`, then `npm run build` before running a compiled test such as `node dist/pi/adapter.test.js` |
+| Runtime or adapter | `npm run test:internal` builds the code and runs every discovered test file |
+| Pi SDK | `npm run compat:sdk-matrix` |
+| Host paths, lifecycle, commands, UI or packaging | [Host matrix](#host-matrix) and the affected [native CLI checks](#runtime-smokes) |
+| Release candidate | Full host matrix, both native CLIs and [package inspection](#package-checks) |
 
-`npm test` is a consumer no-op. It is not a validation command.
+`npm test` exits successfully without running any tests. Use `npm run test:internal` for local verification.
 
 ## Host matrix
 
-Preview the isolated workflow without installing dependencies:
+Each row pins the coding agent and TUI to the same exact version. The matrix runs typecheck and the internal suite for every pair.
+
+| Host | Exact versions | Native CLI coverage in the matrix |
+|---|---|---|
+| Pi | `0.74.0`, `0.79.3`, `0.80.10`, `0.84.1`, `0.85.1`, `0.86.1`, `1.10.0`, `1.11.0` | Run the Pi smoke separately |
+| OMP | `17.0.1`, `17.2.12`, `18.2.6`, `19.6.0`, `19.8.8` | The matrix runs the OMP smoke on each row |
+
+Keep both early Pi rows (`0.74.0` and `0.79.3`). A passing row covers that pair only. To preview the plan without installing packages, then run it:
 
 ```bash
 npm run compat:host-matrix -- --dry-run
-```
-
-Run the full gate:
-
-```bash
 npm run compat:host-matrix
 ```
 
-The matrix verifies:
-
-- exact Pi SDK pairs `0.74.0`, `0.79.3`, `0.80.10`, `0.84.1`, `0.85.1`, `0.86.1`, `1.10.0`, and `1.11.0`
-- exact OMP SDK pairs `17.0.1`, `17.2.12`, `18.2.6`, `19.6.0`, and `19.8.8`
-- typecheck and all discovered internal tests for each row
-- OMP runtime smoke on every supported row
-- native package manifests, exports, packed files, cleanup, and lockfile drift
-
-Keep Pi `0.74.0` and `0.79.3` as the supported floor. The rows verify exact pairs, not every intervening version. The workflow uses temporary copies and isolated home and npm state. A pass does not mutate the working checkout's package files.
+The scripts use temporary copies and isolated home and npm directories. They check the package manifests, exports, packed files, OMP loading without Pi peers, cleanup and changes to the checkout's package files. Finish editing before you start: later rows can copy newer files from the checkout.
 
 ## Runtime smokes
 
-Run both from the repository root:
+Put the target CLIs on `PATH`. The Pi check needs Python 3 and defaults to Pi `1.11.0`. The OMP check needs `tmux` and defaults to OMP `19.8.8` with Bun `>=1.4.4`. Leave the checkout and `dist/` unchanged while the scripts check for unintended writes.
 
 ```bash
 bash scripts/smoke/pi-runtime-smoke.sh --automated
 bash scripts/smoke/omp-runtime-smoke.sh
 ```
 
-These scripts verify native package discovery instead of manual extension paths. Together they cover config and trust paths, tool and lifecycle events, prompt behavior, diagnostics, UI degradation, TUI autocomplete, opt-in human bash interception, logs, package state, and cleanup.
+Both scripts install the packed extension through the host's package manager. At the default versions they exercise config and trust paths, commands, diagnostics, RPC and headless behavior, terminal completion, opt-in human Bash interception, logs and cleanup.
 
-At the default versions, both scripts also run `scripts/smoke/tool-turn.mjs`. A local server supplies the model responses. The installed CLI runs its own tools in a temporary project. The test checks prompt context, argument rewriting, blocked and allowed commands, headless confirmation denial, follow-up delivery, async actions and path filters. It compares writes and edits on disk with `file.changed` and `session.idle`, including a failed edit. It then forks the session and resumes the fork to check `scope` and session metadata. OMP also runs a `task` with `--no-session` to check subagent hooks. These tests need no provider credentials.
+`scripts/smoke/tool-turn.mjs` serves scripted model responses on localhost. The real CLI uses its own tools in a temporary project. No provider key is needed. The default runs check:
 
-The Pi smoke defaults to `1.11.0`. It runs with a non-default agent directory, checks `--agent-dir` precedence on Pi `1.7` and later, and starts an isolated `--no-builtin-tools` process. It finds the package root from the CLI entry for npm-global and Homebrew installs. To check a different row, put the matching Pi CLI on `PATH` and set `PI_TARGET_VERSION`.
+- Context in the actual model request, rewritten arguments, blocked and allowed commands, headless confirmation denial, follow-ups and async actions.
+- Files on disk against `file.changed` and `session.idle`, including path filters and a failed edit.
+- [Session scope](./hooks-reference.md#session-scope) and metadata in a parent, fork and resumed fork. OMP also runs a `task` with `--no-session`.
 
-The OMP smoke defaults to `19.8.8` (Bun `>=1.4.4`). The host matrix selects each OMP row with `OMP_EXPECTED_VERSION`. The isolated TUI skips onboarding and checks hook completion and refresh without linking a Pi TUI package.
+Pi 1.11 also checks `--agent-dir` precedence and `--no-builtin-tools`. The OMP matrix sets `OMP_EXPECTED_VERSION` for each installed CLI and checks terminal completion without linking a Pi TUI package.
+
+### Older Pi releases
+
+Put the exact older CLI on `PATH`, check `pi --version`, then select it explicitly. For example:
+
+```bash
+PI_TARGET_VERSION=0.74.0 bash scripts/smoke/pi-runtime-smoke.sh --automated
+```
+
+Pi 0.x runs a smaller print-mode check for prompt delivery, tool events, idle, cleanup, fork and resume. It skips modern RPC and terminal UI checks. Early Pi releases can install through global npm. Keep the script's isolated npm prefix and `npm root -g` check in place. It pins the installed package version in the temporary settings so older CLIs can find it offline.
 
 ## Widen compatibility claims
 
-Do not widen a host claim from typecheck alone. For each new exact host line:
+Read the [Pi releases](https://github.com/earendil-works/pi/releases) and [OMP releases](https://github.com/can1357/oh-my-pi/releases) for changes to extension APIs, tool arguments, session events and installation. For each new version:
 
 1. Pin the host, coding-agent SDK, and TUI SDK in an isolated matrix row.
 2. Pass typecheck and every internal test.
 3. Pack the same artifact and install it through native discovery.
 4. Verify global, project, profile, trust, and log paths.
-5. Exercise lifecycle, tool, prompt, diagnostics, RPC, headless behavior, TUI autocomplete, and cleanup.
+5. Exercise lifecycle, tool, prompt, diagnostics, RPC, headless behavior, terminal autocomplete and cleanup. Record any checks the host cannot run.
 6. Record exact versions and results with the release or pull request.
 
 `npm run compat:sdk-matrix:future` adds the npm `latest` tag to the Pi rows. It is advisory, even when `latest` resolves to a newer version than the development pins.
 
 ## Package checks
 
-The packed artifact must contain both host entries, public exports, source declarations, and declared examples. It must not contain tests, TypeScript build info, or undeclared build debris.
+Inspect the package before publishing. `npm pack` runs a clean publish build through `prepack`, so rebuild with `npm run build` before running compiled tests again.
 
 ```bash
 npm run build:publish
 npm pack --dry-run
 ```
 
-If an intentional change alters package contents, update `package.json#files` and the package verifier in the same commit.
+Check both host entries, exported JavaScript and declarations, source files, docs, the log helper and the two [shipped example packs](../examples/README.md). Exclude tests, TypeScript build info, stale files and the repository-only snapshot worker. If the inventory changes, update `package.json#files` and the verifier in `scripts/check-host-matrix.sh` together.
 
 ## Timed-hook flake policy
 
