@@ -196,77 +196,55 @@ export function registerAdapter(
   });
 
   // ---- host-specific idle lifecycle ----
-  // Pi <=0.79 is idle at agent_end. Pi >=0.80 emits agent_settled only after
-  // retries, compaction, and queued continuations are exhausted. OMP 17 can
-  // emit agent_end on retry and continuation paths before the session has
-  // genuinely stopped, so top-level OMP sessions must first emit session_stop.
+  // Pi >=0.80.4 emits agent_settled after retries and queued continuations.
+  // OMP can emit agent_end during retries, so top-level OMP sessions must
+  // first emit session_stop.
   let sessionIdleDispatched = false;
-  let sessionIdleGeneration = 0;
-  const pendingOmpIdle = new Map<string, Promise<void>>();
+  let stoppedSessionId: string | undefined;
+  const pendingIdle = new Map<string, Promise<void>>();
 
   pi.on("agent_start", () => {
     sessionIdleDispatched = false;
-    sessionIdleGeneration += 1;
+    stoppedSessionId = undefined;
   });
 
   const dispatchSessionIdle = async (
     ctx: ExtensionContext,
     expectedSessionId?: string,
-    expectedGeneration?: number,
+    assistantStopped = false,
   ): Promise<void> => {
-    if (expectedGeneration !== undefined && expectedGeneration !== sessionIdleGeneration) return;
     if (sessionIdleDispatched) return;
 
     const sessionId = safeGetSessionId(ctx.sessionManager);
-    if (!sessionId || (expectedSessionId !== undefined && sessionId !== expectedSessionId)) return;
-    const sessionMetadata = captureSessionMetadata(ctx, hostKind, pi);
-    if (!ctx.isIdle || !ctx.isIdle()) return;
+    if (!sessionId || (expectedSessionId && sessionId !== expectedSessionId)) return;
+    if (!ctx.isIdle?.() && !(capabilities.busyAtAgentEnd && assistantStopped)) return;
     if (ctx.hasPendingMessages && ctx.hasPendingMessages()) return;
 
+    const sessionMetadata = captureSessionMetadata(ctx, hostKind, pi);
     rememberContext(ctx.cwd, ctx);
     sessionIdleDispatched = true;
     let pending: Promise<void> | undefined;
     try {
       const runtime = getRuntimeFor(ctx.cwd);
       pending = runtime.event(buildSessionIdleEvent(sessionId, sessionMetadata));
-      // OMP can start shutdown without awaiting agent_end handlers.
-      if (hostKind === "omp") pendingOmpIdle.set(sessionId, pending);
+      // OMP and older Pi can start shutdown without awaiting agent_end.
+      pendingIdle.set(sessionId, pending);
       await pending;
     } catch (error) {
       reportDispatchFailure(logger, { cwd: ctx.cwd, event: "session.idle", sessionId }, error);
     } finally {
-      if (pending && pendingOmpIdle.get(sessionId) === pending) pendingOmpIdle.delete(sessionId);
+      if (pending && pendingIdle.get(sessionId) === pending) pendingIdle.delete(sessionId);
     }
   };
 
   if (hostKind === "omp") {
-    let idleCandidate: { sessionId: string; generation: number } | undefined;
     const sessionStopEventApi = pi as unknown as {
       on(event: "session_stop", handler: (_event: unknown, ctx: ExtensionContext) => void): void;
     };
     sessionStopEventApi.on("session_stop", (_event, ctx): void => {
-      const sessionId = safeGetSessionId(ctx.sessionManager);
-      idleCandidate = sessionId
-        ? { sessionId, generation: sessionIdleGeneration }
-        : undefined;
-    });
-
-    pi.on("agent_end", async (event, ctx: ExtensionContext): Promise<void> => {
-      // OMP can pause for background work with an empty queue, then emit a
-      // terminal agent_end without another session_stop.
-      if ("willContinue" in event && event.willContinue === true) return;
-      const candidate = idleCandidate;
-      idleCandidate = undefined;
-      // OMP skips session_stop for subagents. Their terminal agent_end still
-      // goes through the idle, pending-message and duplicate checks above.
-      if (!candidate && !isOmpSubagent(ctx)) return;
-      await dispatchSessionIdle(ctx, candidate?.sessionId, candidate?.generation);
+      stoppedSessionId = safeGetSessionId(ctx.sessionManager);
     });
   } else {
-    pi.on("agent_end", async (_event, ctx: ExtensionContext): Promise<void> => {
-      await dispatchSessionIdle(ctx);
-    });
-
     const settledEventApi = pi as unknown as {
       on(event: "agent_settled", handler: (_event: unknown, ctx: ExtensionContext) => Promise<void>): void;
     };
@@ -275,11 +253,25 @@ export function registerAdapter(
     });
   }
 
+  pi.on("agent_end", async (event, ctx: ExtensionContext): Promise<void> => {
+    // OMP may resume background work without another session_stop. Subagents
+    // skip session_stop entirely, so use their terminal agent_end directly.
+    if ("willContinue" in event && event.willContinue === true) return;
+    const candidate = stoppedSessionId;
+    stoppedSessionId = undefined;
+    if (hostKind === "omp" && !candidate && !isOmpSubagent(ctx)) return;
+
+    // An error may still be retried. Only a normal assistant stop can
+    // substitute for an idle signal on hosts that still report busy here.
+    const last = event.messages?.at(-1);
+    await dispatchSessionIdle(ctx, candidate, last?.role === "assistant" && last.stopReason === "stop");
+  });
+
   // ---- session creation/deletion lifecycle ----
   installSessionLifecycleHandlers(pi, {
     getRuntimeFor,
     rememberContext,
-    pendingOmpIdle,
+    pendingIdle,
     logger,
     reportDispatchFailure,
   }, hostKind);

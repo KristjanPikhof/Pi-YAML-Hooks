@@ -853,6 +853,32 @@ const cases: Case[] = [
     }),
   },
   {
+    name: "OMP before 18.21 reports busy at the final assistant stop, after session_stop",
+    run: () => withSandbox(async ({ projectDir, defaultAgentDir }) => {
+      writeOmpProjectHooks(projectDir, "hooks:\n  - { event: session.idle, actions: [{ notify: idle }] }\n")
+      writeTrust(defaultAgentDir, projectDir)
+      for (const [version, legacy] of [["17.0.1", true], ["18.2.6", true], ["18.20.3", true], ["18.21.0", false], ["19.8.8", false]] as const) {
+        const harness = new FakeOmpHarness(projectDir, defaultAgentDir)
+        ompHooksExtension({ ...harness.createApi(), pi: { getAgentDir: () => defaultAgentDir, VERSION: version } })
+        harness.idle = false
+        const end = (stopReason: string) => harness.emit("agent_end", { messages: [{ role: "assistant", stopReason }] })
+        await harness.agentStart()
+        await end("stop")
+        await harness.sessionStop()
+        await end("error")
+        harness.pendingMessages = true
+        await harness.sessionStop()
+        await end("stop")
+        if (harness.notifications.length) return { ok: false, detail: `${version}: premature idle` }
+        harness.pendingMessages = false
+        await harness.sessionStop()
+        await end("stop")
+        if (harness.notifications.length !== (legacy ? 1 : 0)) return { ok: false, detail: `${version}: wrong idle timing` }
+      }
+      return { ok: true }
+    }),
+  },
+  {
     name: "OMP agent_end evaluates idle after session_stop continuations and dispatches once",
     run: async () =>
       await withSandbox(async ({ projectDir, defaultAgentDir }) => {

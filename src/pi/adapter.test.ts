@@ -20,12 +20,8 @@ const extensionEntrypointPath = currentDir.endsWith(`${path.sep}dist${path.sep}p
 const sharedEntrypointPath = currentDir.endsWith(`${path.sep}dist${path.sep}pi`)
   ? path.resolve(currentDir, "../index.js")
   : path.resolve(currentDir, "../index.ts")
-const { default: piHooksExtension } = (await import(pathToFileURL(extensionEntrypointPath).href)) as {
-  default: (pi: unknown) => void
-}
-const { registerHooksExtension } = (await import(pathToFileURL(sharedEntrypointPath).href)) as {
-  registerHooksExtension: (pi: unknown, profile: { kind: "omp"; agentDir: string }) => void
-}
+const { default: piHooksExtension } = (await import(pathToFileURL(extensionEntrypointPath).href)) as Pick<typeof import("../index.js"), "default">
+const { registerHooksExtension } = (await import(pathToFileURL(sharedEntrypointPath).href)) as typeof import("../index.js")
 
 interface Case {
   readonly name: string
@@ -90,7 +86,7 @@ class FakePiHarness {
     this.sessionId = sessionId
   }
 
-  register(): void {
+  register(piVersion?: string): void {
     const piGeneration = this.sessionGeneration
     const pi = {
       on: (event: string, handler: PiHandler) => {
@@ -116,7 +112,8 @@ class FakePiHarness {
       getThinkingLevel: () => this.reasoningLevel,
     } as unknown as Parameters<typeof piHooksExtension>[0]
 
-    if (this.hostKind === "pi") piHooksExtension(pi)
+    if (piVersion) registerHooksExtension(pi, { kind: "pi" }, piVersion)
+    else if (this.hostKind === "pi") piHooksExtension(pi)
     else {
       const homeDir = process.env.HOME || process.env.USERPROFILE || os.homedir()
       registerHooksExtension(pi, { kind: "omp", agentDir: path.join(homeDir, ".omp", "agent") })
@@ -468,6 +465,50 @@ const cases: Case[] = [
           ? { ok: true }
           : { ok: false, detail: `notifications=${JSON.stringify(harness.notifications)}` }
       }),
+  },
+  {
+    name: "Pi before 0.80.4 stays busy inside its last agent_end but has no agent_settled",
+    run: () => withIsolatedProject(true, async projectDir => {
+      writeProjectHooks(projectDir, "hooks:\n  - { event: session.idle, actions: [{ notify: idle }] }\n")
+      for (const version of ["0.74.0", "0.79.3", "0.80.4", "1.11.0"]) {
+        const harness = new FakePiHarness(projectDir)
+        harness.register(version)
+        harness.idle = false
+        const end = (stopReason: string) => harness.emit("agent_end", { messages: [{ role: "assistant", stopReason }] })
+        await harness.agentStart()
+        await end("error")
+        harness.pendingMessages = true
+        await end("stop")
+        if (harness.notifications.length) return { ok: false, detail: `${version}: premature idle` }
+        harness.pendingMessages = false
+        await end("stop")
+        const legacy = version === "0.74.0" || version === "0.79.3"
+        if (harness.notifications.length !== (legacy ? 1 : 0)) return { ok: false, detail: `${version}: wrong idle timing` }
+        harness.idle = true
+        await harness.agentSettled()
+        if (harness.notifications.join() !== "idle") return { ok: false, detail: `${version}: expected exactly one idle` }
+      }
+      return { ok: true }
+    }),
+  },
+  {
+    name: "Pi 0.74 shutdown waits for idle work even when the host does not await agent_end",
+    run: () => withIsolatedProject(true, async projectDir => {
+      writeProjectHooks(projectDir, `hooks:
+  - { event: session.idle, actions: [{ bash: "sleep 0.1" }, { notify: idle }] }
+  - { event: session.deleted, actions: [{ notify: deleted }] }
+`)
+      const harness = new FakePiHarness(projectDir)
+      harness.register("0.74.0")
+      harness.idle = false
+      await harness.agentStart()
+      const ending = harness.emit("agent_end", { messages: [{ role: "assistant", stopReason: "stop" }] })
+      harness.idle = true
+      await harness.sessionShutdown("quit")
+      const atShutdown = harness.notifications.join()
+      await ending
+      return atShutdown === "idle,deleted" ? { ok: true } : { ok: false, detail: atShutdown }
+    }),
   },
   {
     name: "session.idle waits for agent_settled when agent_end is not yet idle",

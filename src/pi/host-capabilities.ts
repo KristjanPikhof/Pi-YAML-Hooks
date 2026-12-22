@@ -1,5 +1,5 @@
 /**
- * Host capabilities that only exist on newer Pi/OMP SDKs.
+ * Version-specific Pi/OMP host behavior.
  *
  * The extension ships with `peerDependencies: "*"`, so it must degrade to a
  * documented no-op on older hosts. Native entries supply the running host's
@@ -21,8 +21,12 @@ export interface HostCapabilities {
   readonly toolArgsRewrite: boolean
   /** OMP >= 18 accepts `deliverAs: "aside"` on its message APIs. */
   readonly asideDelivery: boolean
+  /** The host clears its busy flag after the last extension notification. */
+  readonly busyAtAgentEnd?: boolean
 }
 
+const PI_AGENT_SETTLED_MIN = "0.80.4"
+const OMP_IDLE_AGENT_END_MIN = "18.21.0"
 const PI_ARGS_REWRITE_MIN = "0.84.0"
 const OMP_ARGS_REWRITE_MIN = "18.0.0"
 const OMP_ASIDE_MIN = "18.0.0"
@@ -103,10 +107,18 @@ export function detectHostCapabilities(
     sdkVersion !== undefined && compareVersionStrings(sdkVersion, minimum) >= 0
 
   if (kind === "omp") {
-    return { toolArgsRewrite: atLeast(OMP_ARGS_REWRITE_MIN), asideDelivery: atLeast(OMP_ASIDE_MIN) }
+    return {
+      toolArgsRewrite: atLeast(OMP_ARGS_REWRITE_MIN),
+      asideDelivery: atLeast(OMP_ASIDE_MIN),
+      busyAtAgentEnd: atLeast("17.0.1") && !atLeast(OMP_IDLE_AGENT_END_MIN),
+    }
   }
 
-  return { toolArgsRewrite: atLeast(PI_ARGS_REWRITE_MIN), asideDelivery: false }
+  return {
+    toolArgsRewrite: atLeast(PI_ARGS_REWRITE_MIN),
+    asideDelivery: false,
+    busyAtAgentEnd: atLeast("0.74.0") && !atLeast(PI_AGENT_SETTLED_MIN),
+  }
 }
 
 /** Test seam: drop the memoized SDK version lookups. */
