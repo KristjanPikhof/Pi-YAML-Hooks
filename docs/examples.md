@@ -1,6 +1,8 @@
 # Hook examples
 
-Copy the closest example into a global or trusted project `hooks.yaml`, then adapt the command and paths. See [Setup](./setup.md) for file locations and trust.
+Each YAML block is a complete file. To combine examples, keep one `hooks:` key and append the entries under it. Start with [one hook](./setup.md#create-a-hook-file) in a scratch project. Run `/hooks-validate` and `/hooks-status`, then try a matching and a non-matching event.
+
+For a quick test, [show an idle notification](#notify-when-a-turn-settles). To control tools, [ask for approval](#confirm-every-bash-tool-call), [block a command](#block-a-destructive-command) or [rewrite an argument](#rewrite-a-read-path).
 
 ## Add context to the current prompt
 
@@ -11,14 +13,16 @@ hooks:
   - id: database-prompt-context
     event: user.prompt.submit
     actions:
-      - bash: >-
-          node -e 'let input = ""; process.stdin.on("data", c => input += c);
-          process.stdin.on("end", () => { const { prompt = "" } = JSON.parse(input);
-          if (/\b(database|migration)\b/i.test(prompt))
-          process.stdout.write("Use a reversible migration and preserve existing data."); });'
+      - bash: |
+          node -e '
+            const { prompt = "" } = JSON.parse(require("node:fs").readFileSync(0, "utf8"));
+            if (/\b(database|migration)\b/i.test(prompt)) {
+              console.log("Use a reversible migration and preserve existing data.");
+            }
+          '
 ```
 
-Successful stdout becomes system context for the same turn. Keep prompt hooks fast and local because they run synchronously. The hook receives the expanded prompt as sensitive text and cannot rewrite or block it.
+Ask for a database migration, then try a question about CSS. Only the first gets the extra instruction. The script receives the expanded prompt, which can contain sensitive text. Keep it local and fast. See [prompt context](./hooks-reference.md#prompt-context) for limits and failure handling.
 
 ## Confirm every bash tool call
 
@@ -32,7 +36,7 @@ hooks:
           message: "Approve this bash tool call."
 ```
 
-Approval lets the call continue. Rejection blocks it. Without UI, confirmation denies by default.
+Ask the agent to run `pwd`. Reject the first request and approve the next. Without a confirmation UI the call is denied by default. Human `!` commands need a [separate opt-in](./hooks-reference.md#optional-human-bash-interception).
 
 ## Block a destructive command
 
@@ -40,15 +44,40 @@ Approval lets the call continue. Rejection blocks it. Without UI, confirmation d
 hooks:
   - id: block-hard-reset
     event: tool.before.bash
+    action: stop
     actions:
-      - bash: >-
-          payload=$(cat);
-          case "$payload" in
-            *"git reset --hard"*) echo "Blocked git reset --hard" >&2; exit 2;;
-          esac
+      - bash: |
+          node -e '
+            const { tool_args } = JSON.parse(require("node:fs").readFileSync(0, "utf8"));
+            if (/^\s*git\s+reset\s+--hard(?:\s|$)/.test(tool_args?.command ?? "")) {
+              console.error("Blocked git reset --hard");
+              process.exit(2);
+            }
+          '
 ```
 
-Exit code `2` blocks a pre-tool call. For a real policy, parse the stdin JSON in a script instead of matching the serialized payload with shell patterns. The [pre-tool guard pack](../examples/pre-tool-developer-guards/) provides a script-backed version.
+Exit code `2` blocks the call. The pattern checks a literal command at the start of the input. It can miss aliases, compound commands and other shell syntax. Test guards with [sample JSON](../examples/pre-tool-developer-guards/README.md#test-without-running-a-command) so a missed match cannot run a destructive command.
+
+## Rewrite a read path
+
+With Pi 0.84 or later or OMP 18 or later, redirect a request for `guide.md` to an existing `README.md`:
+
+```yaml
+hooks:
+  - id: read-guide
+    event: tool.before.read
+    action: modify
+    actions:
+      - bash: |
+          node -e '
+            const { tool_args } = JSON.parse(require("node:fs").readFileSync(0, "utf8"));
+            if (tool_args?.path === "guide.md") {
+              console.log(JSON.stringify({ tool_args: { path: "README.md" } }));
+            }
+          '
+```
+
+Ask the agent to read `guide.md` using the `read` tool. Other paths pass through unchanged because the script prints nothing. Older hosts use the original path. See [argument rewriting](./hooks-reference.md#rewriting-tool-arguments).
 
 ## Log file changes
 
@@ -57,10 +86,15 @@ hooks:
   - id: log-file-changes
     event: file.changed
     actions:
-      - bash: 'mkdir -p .pi-hook-logs && cat >> .pi-hook-logs/file-changed.ndjson'
+      - bash: |
+          mkdir -p .pi-hook-logs || exit 1
+          node -e '
+            const { event, files, changes } = JSON.parse(require("node:fs").readFileSync(0, "utf8"));
+            console.log(JSON.stringify({ event, files, changes }));
+          ' >> .pi-hook-logs/file-changed.ndjson
 ```
 
-Each matching event appends its stdin JSON. This is a simple way to inspect actual `files` and `changes` payloads before writing a larger automation.
+Ask the agent to write a scratch file and edit it once. Expect two JSON lines in `.pi-hook-logs/file-changed.ndjson` under the session's working directory. This example omits `tool_args`, which may contain the entire file. Keep the log out of Git.
 
 ## Filter by path
 
@@ -91,22 +125,22 @@ hooks:
       - notify: "Only source TypeScript changed"
 ```
 
-Use `file.changed` when the workflow should work across mutation tools. Use `tool.after.<name>` when the specific tool matters.
+Try editing `src/main.ts` and `docs/notes.md` in one turn. The first hook matches the TypeScript edit. The second skips the mixed set at idle. [Path conditions](./hooks-reference.md#conditions) check the destination of a rename.
 
 ## Run work in the background
 
 ```yaml
 hooks:
-  - id: async-upload
+  - id: async-check
     event: tool.after.write
     async:
-      group: uploads
+      group: checks
       concurrency: 2
     actions:
-      - bash: "./scripts/upload-artifact.sh"
+      - bash: "git diff --check"
 ```
 
-Async hooks are bash-only and cannot run on pre-tool, idle, or prompt events. Hooks with the same group share a bounded queue.
+This checks unstaged changes to tracked files in a Git project. Read the result in the [debug log](./debugging-hooks.md#trace-one-hook). Failure cannot undo the write. [Async hooks](./hooks-reference.md#async-hooks) accept only Bash actions and cannot run on pre-tool, idle or prompt events.
 
 ## Run only in main or child sessions
 
@@ -118,14 +152,14 @@ hooks:
     actions:
       - setStatus: "Main session idle"
 
-  - id: child-created
-    event: session.created
+  - id: child-idle
+    event: session.idle
     scope: child
     actions:
-      - notify: "Child session created"
+      - notify: "Child session idle"
 ```
 
-`scope` filters where the hook fires. Omit it or use `all` for every session.
+Finish a turn in the original session, then in a linked fork. Expect a status entry in the original and a notification in the fork. For guards that should apply to every session, use `all` or omit `scope`. See [how Pi and OMP identify child sessions](./hooks-reference.md#session-scope).
 
 ## Replace a global hook in one project
 
@@ -174,7 +208,7 @@ hooks:
             command: "npm test"
 ```
 
-The current session receives a prompt asking it to run the tool. The action is advisory; it does not invoke `bash` directly.
+The current matching session receives a prompt asking it to run `npm test`. The agent decides whether to do it. Replace the command with your project's test command. To execute it directly, use a [Bash action](./hooks-reference.md#bash).
 
 ## Notify when a turn settles
 
@@ -186,23 +220,14 @@ hooks:
       - notify: "Agent is idle"
 ```
 
-This is the smallest UI-visible smoke test. In a context without the notification method, it logs a degradation instead.
+Send a short prompt in the interactive terminal. Expect one notification when the turn settles. If your host runs headless, use the [log example](#log-file-changes) to check a visible side effect.
 
 ## Complete example packs
 
 | Pack | Use |
 |---|---|
-| [Pre-tool developer guards](../examples/pre-tool-developer-guards/) | Block risky shell commands, protected-file edits, and dependency installs |
-| [Post-tool developer feedback](../examples/post-tool-developer-feedback/) | Log source changes, update status, and request checks after dependency changes |
-| [Snapshot autocommit worker](../examples/atomic-commit-snapshot-worker/) | Explore a repository-only Python queue and commit worker |
+| [Pre-tool developer guards](../examples/pre-tool-developer-guards/README.md) | Block risky shell commands, protected-file edits and dependency installs |
+| [Post-tool developer feedback](../examples/post-tool-developer-feedback/README.md) | Log source changes, update status and request checks after dependency changes |
+| [Snapshot autocommit worker](https://github.com/KristjanPikhof/Pi-YAML-Hooks/tree/main/examples/atomic-commit-snapshot-worker) | Queue snapshots for local Git commits in a disposable test repository |
 
-The first two packs ship in the npm package. The snapshot worker is repository-only and is not a built-in feature.
-
-## Test an example
-
-1. Add one hook.
-2. Run `/hooks-validate` and `/hooks-status`.
-3. Trigger the smallest matching event.
-4. Check the UI, side effect, or [structured log](./debugging-hooks.md).
-
-Do not rely on a hook until you have observed its intended match and one non-match.
+All packs are opt-in. The first two ship in the npm package. The snapshot worker lives only in the repository. See [pack installation](../examples/README.md#install-a-pack).

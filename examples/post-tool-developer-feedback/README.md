@@ -1,28 +1,27 @@
 # Post-tool developer feedback
 
-This pack demonstrates three post-tool patterns:
+Use this pack to see what the agent wrote and request a check when dependencies change. The [hooks](./hooks.yaml) listen for `tool.after.write` and `tool.after.edit`.
 
-- append source mutation context to `.pi-hook-logs/tool-events.ndjson`
-- set a status entry when dependency metadata changes
-- ask the current agent session to run `npm test` after a dependency-file change
+| Matching path | Result |
+|---|---|
+| `src/**`, `test/**`, `tests/**` | The [logger](./post-tool-log.mjs) appends a timestamp, event, tool name, files and changes to `.pi-hook-logs/tool-events.ndjson`. |
+| `package.json`, `package-lock.json`, `pnpm-lock.yaml`, `yarn.lock`, `bun.lock` | The hook sets **Dependency metadata changed** when the host supports status updates. It also asks the current matching session to run `npm test`. |
 
-The final action uses `tool:`. It sends a follow-up prompt; it does not invoke the test command directly.
+The [tool action](../../docs/hooks-reference.md#tool) sends a follow-up prompt. The agent decides whether to run the command. Change both `npm test` entries to your project's test command before [installing the pack](../README.md#install-a-pack). Keep `.pi-hook-logs/` out of Git.
 
-## Install
+## Test the logger
 
-Copy this directory into your project, or keep it at the same repo-relative path. Merge [`hooks.yaml`](./hooks.yaml) into `.pi/hook/hooks.yaml` or `.omp/hook/hooks.yaml`, then run `/hooks-trust` and `/hooks-validate`.
+From the pack directory, send one sample event to a temporary directory:
 
-The YAML expects the logger at:
-
-```text
-./examples/post-tool-developer-feedback/post-tool-log.mjs
+```bash
+scratch=$(mktemp -d)
+logger="$PWD/post-tool-log.mjs"
+(cd "$scratch" && node "$logger" <<<'{"event":"tool.after.edit","tool_name":"edit","files":["src/demo.ts"]}')
+cat "$scratch/.pi-hook-logs/tool-events.ndjson"
 ```
 
-Update the path and the follow-up test command for your project.
+Expect one JSON line with `tool` set to `edit` and `files` containing `src/demo.ts`. The logger leaves out tool arguments, which can include file contents.
 
-## Verify
+## Check the installed hooks
 
-1. Edit a file under `src/`, `test/`, or `tests/` through the host.
-2. Check `.pi-hook-logs/tool-events.ndjson` for the event.
-3. Edit a supported package or lock file.
-4. Check the status entry and confirm that the current session receives the test request.
+In a scratch project, ask the agent to use `write` on `src/demo.ts`, then `edit` on the same file. Expect two lines in the project's log. A write to `docs/demo.md` should leave the count unchanged. An edit to the root `package.json` should trigger the status and test request. If a path misses, check the [working directory and filters](../../docs/hooks-reference.md#conditions).

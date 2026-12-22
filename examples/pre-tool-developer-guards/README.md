@@ -1,33 +1,28 @@
 # Pre-tool developer guards
 
-This pack reads pre-tool JSON and exits with code `2` when a rule blocks the call. It covers obvious destructive shell commands, protected file paths, and dependency-install commands.
+The [four hooks](./hooks.yaml) pass the proposed tool call to [pre-tool-policy.mjs](./pre-tool-policy.mjs). The script reads [JSON from stdin](../../docs/hooks-reference.md#bash-input). Exit `0` allows the call. Exit `2` [blocks it](../../docs/hooks-reference.md#blocking) and explains why on stderr.
 
-The patterns are guardrails, not a security boundary. Shell quoting, variables, aliases, and indirect execution can bypass string matching. Use operating-system isolation for hostile code.
+| Hook | What it checks |
+|---|---|
+| `guard-risky-bash` | Hard resets, destructive Git cleans, broad `rm -rf` targets, recursive `chmod 777` and pipe-to-shell installs |
+| `guard-protected-write` and `guard-protected-edit` | A single target path such as `.env.local`, `credentials.json`, a key file or a file under `.ssh/` or `secrets/` |
+| `guard-package-install` | Common dependency commands for JavaScript, Python, Rust and Go, using `--package-install-only` |
 
-## Install
+## Test without running a command
 
-Copy this directory into your project, or keep it at the same repo-relative path. Merge [`hooks.yaml`](./hooks.yaml) into the project's `.pi/hook/hooks.yaml` or `.omp/hook/hooks.yaml`, then run:
+Run these checks in this pack's directory. The script reads the command as text and never executes it. The first input should pass silently. Each of the others should print a reason and return `2`.
 
-```text
-/hooks-trust
-/hooks-validate
-/hooks-status
+```bash
+node pre-tool-policy.mjs <<<'{"tool_name":"bash","tool_args":{"command":"pwd"}}'
+node pre-tool-policy.mjs <<<'{"tool_name":"bash","tool_args":{"command":"git reset --hard"}}'
+node pre-tool-policy.mjs <<<'{"tool_name":"edit","tool_args":{"path":"config/.env.local"}}'
+node pre-tool-policy.mjs --package-install-only <<<'{"tool_name":"bash","tool_args":{"command":"npm install"}}'
 ```
 
-The YAML expects this script at:
+## Enable the guards
 
-```text
-./examples/pre-tool-developer-guards/pre-tool-policy.mjs
-```
+Follow the [pack installation steps](../README.md#install-a-pack). Ask the agent to run `pwd` and check `guard-risky-bash` in the [debug log](../../docs/debugging-hooks.md#trace-one-hook). Human `!` commands need a [separate opt-in](../../docs/hooks-reference.md#optional-human-bash-interception).
 
 Update the path if you place the pack elsewhere.
 
-## Rules
-
-| Hook | Blocks |
-|---|---|
-| `guard-risky-bash` | Hard resets, destructive clean commands, broad `rm -rf`, recursive `chmod 777`, and pipe-to-shell installs |
-| `guard-protected-write` and `guard-protected-edit` | Common environment, credential, key, certificate, `.ssh`, and `secrets` paths |
-| `guard-package-install` | Common JavaScript, Python, Rust, and Go dependency changes |
-
-To test safely, ask the agent to run a harmless command, then a command that matches one rule. Confirm the first runs and the second is blocked with the expected reason.
+These patterns catch common mistakes. Quoting, aliases, indirect execution, other tools and multi-file edits can bypass them. A missing script or a timeout also lets the call proceed. Use operating-system isolation for untrusted code.
