@@ -579,7 +579,7 @@ export function getActionDetails(action: HookAction): Record<string, unknown> {
   }
 
   if ("tool" in action) {
-    return { name: action.tool.name, args: action.tool.args ?? {} }
+    return { name: action.tool.name }
   }
 
   if ("bash" in action) {
