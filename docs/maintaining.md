@@ -46,8 +46,8 @@ Both scripts install the packed extension through the host's package manager. At
 
 `scripts/smoke/tool-turn.mjs` serves scripted model responses on localhost. The real CLI uses its own tools in a temporary project. No provider key is needed. The default runs check:
 
-- Context in the actual model request, rewritten arguments, blocked and allowed commands, headless confirmation denial, follow-ups and async actions.
-- Files on disk against `file.changed` and `session.idle`, including path filters and a failed edit.
+- Context in the actual model request, a guard on a rewritten destination, blocked and allowed commands, headless confirmation denial, follow-ups and async actions.
+- Files on disk against `file.changed` and `session.idle`, including path filters and a failed edit. OMP also previews a two-file AST edit and applies it through Bash.
 - [Session scope](./hooks-reference.md#session-scope) and metadata in a parent, fork and resumed fork. OMP also runs a `task` with `--no-session`.
 
 Pi 1.11 also checks `--agent-dir` precedence and `--no-builtin-tools`. The OMP matrix sets `OMP_EXPECTED_VERSION` for each installed CLI and checks terminal completion without linking a Pi TUI package.

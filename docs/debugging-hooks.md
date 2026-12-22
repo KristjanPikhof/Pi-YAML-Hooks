@@ -55,7 +55,8 @@ Filtering and formatting require `jq`. Unfiltered `--raw` works without it. The 
 |---|---|
 | The wrong hook runs in a fork | Check the [parent link or subagent identity](./hooks-reference.md#session-scope). A standalone Pi process can match `main`. |
 | A path condition never matches | Check `files` and `changes` on the event. Path filters use the destination for a rename and skip events without paths. See [file changes](./hooks-reference.md#file-changes). |
-| A guard lets a command through | A pre-tool Bash guard must exit `2` to block. Test the script with [sample input](../examples/pre-tool-developer-guards/README.md#test-without-running-a-command). Human `!` commands require [opt-in](./hooks-reference.md#optional-human-bash-interception). |
+| A guard lets a command through | Put the guard after any [rewrites](./hooks-reference.md#rewriting-tool-arguments). A pre-tool Bash guard must exit `2` to block. Test the script with [sample input](../examples/pre-tool-developer-guards/README.md#test-without-running-a-command). Human `!` commands require [opt-in](./hooks-reference.md#optional-human-bash-interception). |
+| OMP previews an edit but no file hook runs | Wait for OMP to apply the edit. If it runs `resolve` through Bash, check `tool.after.bash` and [file changes](./hooks-reference.md#file-changes). |
 | A rewrite has no effect | Check [host versions and the stdout format](./hooks-reference.md#rewriting-tool-arguments). Send diagnostics to stderr. |
 | The model misses context | Check that the turn has a user prompt and the hook exits `0` with nonempty stdout. Check truncation and the [64 KiB limit](./hooks-reference.md#prompt-context). |
 | Approval fails or a notification is missing | The host must expose the [matching UI method](./hooks-reference.md#host-ui-and-diagnostics). Headless confirmation denies by default. |

@@ -62,9 +62,11 @@ Pi links to a parent session file. OMP can also store the parent's ID. If the on
 | `session.idle` | After the turn settles with no queued continuation | Collected file changes are available here |
 | `session.deleted` | During shutdown or session switch | Best-effort and deduplicated |
 
-For a successful `write`, the order is `tool.before.*`, `tool.before.write`, `file.changed`, `tool.after.*`, then `tool.after.write`. A blocked call may have no result. A failed call can still produce `tool.after.*` without any changed files.
+For a successful `write`, the order is `tool.before.*`, `tool.before.write`, `file.changed`, `tool.after.*`, then `tool.after.write`. Overlapping calls keep that order for each result. A blocked call may have no result. A failed call can still produce `tool.after.*` without any changed files.
 
 Validation and terminal autocomplete use the host's built-in names, including optional tools such as Pi's `tool_search` and OMP's `video_read`. A suggested tool may be disabled in this session. Custom tools can match by name or wildcard even if validation warns about the name.
+
+OMP can expose tools such as `resolve` and `reject` directly or run them as Bash commands. Check `tool_name` on `tool.before.*` to see which applies. For example, guard `tool.before.bash` when OMP runs `resolve` through Bash. In that case there's no separate `tool.before.resolve` event.
 
 ### Prompt context
 
@@ -82,11 +84,12 @@ Pi 0.86 and later supply a mutable prompt section for extensions. On older Pi ve
 
 - Pi 1.11 keeps a leading `@` and Unicode spaces. If `edit` finds the file under another spelling, the extension uses the filename in the applied patch. It decodes local `file://` URLs into filesystem paths.
 - OMP can report the resolved path of a write or the operations it applied during an edit. For a multi-file edit, only successful entries contribute paths.
+- OMP's `ast_edit` preview and a discarded preview contribute no paths. The tool that applies the edit (`ast_edit`, `resolve` or `bash`) reports the files it changed. If the preview went stale, only the files OMP says it updated count.
 - A failed `write` or `edit` without evidence of an applied change contributes no paths. The extension prefers reported results over conflicting request fields.
 
 For `bash`, the extension infers changes from commands using `rm`, `git rm`, `mv`, `git mv`, `cp`, `git cp`, `touch` or `mkdir`. A failed command can still produce a path. Shell scripts, redirects and other commands may change files without producing a path.
 
-Custom tools named `multiedit`, `patch`, or `apply_patch` can also provide mutation paths. Unknown and non-mutating tools are pathless.
+For custom tools named `multiedit`, `patch`, or `apply_patch`, the extension uses successful entries in `details.perFileResults` when available. Otherwise it infers paths from successful calls only. Unknown and non-mutating tools are pathless.
 
 ### Idle and shutdown
 
@@ -190,7 +193,7 @@ actions:
       message: "Approve this bash call."
 ```
 
-`message` is required. Rejection blocks only on `tool.before.*`. Without UI, confirmation denies unless `PI_YAML_HOOKS_CONFIRM_AUTO_APPROVE=1` is set.
+`message` is required. A rejection or confirmation error blocks a `tool.before.*` call. Without UI, confirmation denies unless `PI_YAML_HOOKS_CONFIRM_AUTO_APPROVE=1` is set.
 
 ### `setStatus`
 
@@ -241,7 +244,8 @@ hooks:
 - Print a single JSON object with a `tool_args` object. Invalid output produces a warning. Empty output, failures, timeouts and truncated input or output leave the arguments alone.
 - A block wins. When the same call also blocks, the replacement is dropped and the tool does not run.
 - Revisions shallow-merge into the original arguments. Omitted fields remain unchanged; a supplied field replaces its entire value.
-- Wildcard hooks run before tool-specific hooks. Within each event bucket, hooks run in config order; patch aliases are combined in alias order. Later revisions overwrite earlier keys.
+- Wildcard hooks run before tool-specific hooks. Hooks for the same event run in config order. The `patch` bucket runs before `apply_patch` for either alias.
+- Put guards after rewrites. On supported hosts, each later Bash action sees earlier revisions in `tool_args`. If two actions change the same field, the last value wins. Earlier guards don't run again.
 - Pi `0.84` and later and OMP `18` and later apply the replacement. Native installs use the running host's version, even when the plugin has no local copy of the SDK. Older hosts run the original arguments and log a one-time skip.
 - OMP treats the returned object as execution input. Some tools expose extra fields to hooks, such as a derived `path` for a hashline edit. Test the resulting tool call in a scratch project before relying on that rewrite.
 
@@ -342,7 +346,7 @@ The extension also sets legacy `OPENCODE_*` aliases for the project, worktree, s
 
 Set `PI_YAML_HOOKS_ENABLE_USER_BASH=1` to route human `!` and `!!` commands through `tool.before.bash` hooks. This mode is off by default.
 
-It runs pre-bash hooks only. It does not emit `tool.after.*` or `file.changed`. Trusted project hooks can read, block, or leak the typed command, so enable it only when every loaded hook is trusted.
+Every guard sees the command as typed. `action: modify` cannot rewrite it. Human commands trigger only pre-tool hooks and produce no `tool.after.*` or `file.changed` events. Trusted project hooks can read, block, or leak the typed command, so enable this only when every loaded hook is trusted.
 
 ## Limits
 

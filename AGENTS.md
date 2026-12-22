@@ -41,7 +41,8 @@ Agent contract for `pi-yaml-hooks`. Facts only; tutorials in `docs/`.
 ## Paths, trust, imports
 
 - Conditions: `matchesCodeFiles` legacy single-file; `matchesAnyPath` / `matchesAllPaths` only on `file.changed`, `session.idle`, `tool.after.*` when paths exist; pathless/non-mutating tools never match.
-- Mutation paths come from `src/core/tool-paths.ts`: `write|edit|multiedit|patch|apply_patch|bash`; unknown tools are pathless.
+- `src/core/tool-paths.ts` infers mutations for `write|edit|multiedit|patch|apply_patch|bash`. `src/pi/event-mappers.ts` handles reported results, including OMP `ast_edit` applied directly, by `resolve` or through Bash. Previews and discarded edits are pathless.
+- On hosts with rewrite support, later Bash actions see earlier revisions before the adapter commits them. A block discards all revisions. Human `user_bash` commands always retain their typed input.
 - One global root config + one project root config; project discovery is repo/worktree-aware, not exact-cwd-only.
 - Hook trust is separate from host package/project trust. Persistent trust uses the active Pi or OMP agent directory; OMP legacy `.pi` project fallback requires OMP trust and never inherits Pi trust. Entries are absolute canonical repo/worktree anchors.
 - Shortcuts: `/hooks-trust`, or the opt-in per-process `PI_YAML_HOOKS_TRUST_PROJECT=1`.
