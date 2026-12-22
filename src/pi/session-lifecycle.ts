@@ -28,11 +28,15 @@ import {
 import { safeGetSessionId } from "./host-adapter.js";
 import { captureSessionMetadata } from "./session-metadata.js";
 
+// Reserve at least 500 ms of OMP's two-second shutdown window for deletion hooks.
+const OMP_IDLE_DRAIN_MS = 1_500;
+
 export interface SessionLifecycleDeps {
   /** Returns the runtime for `cwd`, lazily constructing it on first use. */
   getRuntimeFor(cwd: string): HooksRuntime;
   /** Records the freshest ExtensionContext for this cwd. */
   rememberContext(cwd: string, ctx: ExtensionContext): void;
+  pendingOmpIdle: ReadonlyMap<string, Promise<void>>;
   /** Logger reference (already constructed by the caller). */
   logger: ReturnType<typeof getPiHooksLogger>;
   /** Shared dispatch-failure reporter for adapter handlers. */
@@ -205,6 +209,18 @@ export function installSessionLifecycleHandlers(
     if (!sessionId) return;
     const sessionMetadata = captureSessionMetadata(ctx, hostKind, pi);
     if (pendingOmpSwitch?.sessionId === sessionId) pendingOmpSwitch = undefined;
+    const idle = deps.pendingOmpIdle.get(sessionId);
+    if (idle) {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const deadline = new Promise<void>((resolve) => { timer = setTimeout(resolve, OMP_IDLE_DRAIN_MS); });
+      try {
+        await Promise.race([idle, deadline]);
+      } catch (error) {
+        reportDispatchFailure(logger, { cwd: ctx.cwd, event: "session.idle", sessionId }, error);
+      } finally {
+        clearTimeout(timer);
+      }
+    }
     await dispatchSessionDeleted(ctx.cwd, sessionId, extractReason(event), sessionMetadata);
   });
 

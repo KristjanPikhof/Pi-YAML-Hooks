@@ -202,6 +202,7 @@ export function registerAdapter(
   // genuinely stopped, so only its session_stop event is an idle candidate.
   let sessionIdleDispatched = false;
   let sessionIdleGeneration = 0;
+  const pendingOmpIdle = new Map<string, Promise<void>>();
 
   pi.on("agent_start", () => {
     sessionIdleDispatched = false;
@@ -244,15 +245,23 @@ export function registerAdapter(
         : undefined;
     });
 
-    pi.on("agent_end", async (_event, ctx: ExtensionContext): Promise<void> => {
+    pi.on("agent_end", async (event, ctx: ExtensionContext): Promise<void> => {
+      // OMP can pause for background work with an empty queue, then emit a
+      // terminal agent_end without another session_stop.
+      if ("willContinue" in event && event.willContinue === true) return;
       const candidate = idleCandidate;
       idleCandidate = undefined;
       if (!candidate) return;
 
-      // OMP emits this agent_end only after every session_stop handler has
-      // settled and its continuation result has been queued. Retry and other
-      // nonterminal agent_end events have no armed candidate and are ignored.
-      await dispatchSessionIdle(ctx, candidate.sessionId, candidate.generation);
+      // OMP can start shutdown without awaiting agent_end handlers.
+      const { sessionId, generation } = candidate;
+      const pending = dispatchSessionIdle(ctx, sessionId, generation);
+      pendingOmpIdle.set(sessionId, pending);
+      try {
+        await pending;
+      } finally {
+        if (pendingOmpIdle.get(sessionId) === pending) pendingOmpIdle.delete(sessionId);
+      }
     });
   } else {
     pi.on("agent_end", async (_event, ctx: ExtensionContext): Promise<void> => {
@@ -271,6 +280,7 @@ export function registerAdapter(
   installSessionLifecycleHandlers(pi, {
     getRuntimeFor,
     rememberContext,
+    pendingOmpIdle,
     logger,
     reportDispatchFailure,
   }, hostKind);

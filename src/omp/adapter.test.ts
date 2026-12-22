@@ -770,6 +770,43 @@ const cases: Case[] = [
       }),
   },
   {
+    name: "OMP shutdown waits for an in-flight idle hook before session.deleted",
+    run: () => withSandbox(async ({ projectDir, defaultAgentDir }) => {
+      writeOmpProjectHooks(projectDir, `hooks:
+  - event: session.idle
+    actions: [{ bash: "sleep 0.1" }, { notify: idle }]
+  - event: session.deleted
+    actions: [{ notify: deleted }]
+`)
+      writeTrust(defaultAgentDir, projectDir)
+      const harness = new FakeOmpHarness(projectDir, defaultAgentDir)
+      harness.register()
+      await harness.agentStart()
+      await harness.sessionStop()
+      const ending = harness.agentEnd()
+      await harness.sessionShutdown("quit")
+      const atShutdown = harness.notifications.join(",")
+      await ending
+      return atShutdown === "idle,deleted" ? { ok: true } : { ok: false, detail: atShutdown }
+    }),
+  },
+  {
+    name: "OMP agent_end with willContinue is a pause even when the queue is empty",
+    run: () => withSandbox(async ({ projectDir, defaultAgentDir }) => {
+      writeOmpProjectHooks(projectDir, "hooks:\n  - { event: session.idle, actions: [{ notify: idle }] }\n")
+      writeTrust(defaultAgentDir, projectDir)
+      const harness = new FakeOmpHarness(projectDir, defaultAgentDir)
+      harness.register()
+      await harness.agentStart()
+      await harness.sessionStop()
+      await harness.emit("agent_end", { type: "agent_end", willContinue: true, awaitingAsyncWork: true })
+      const paused = harness.notifications.length
+      await harness.agentEnd()
+      return paused === 0 && harness.notifications.join(",") === "idle"
+        ? { ok: true } : { ok: false, detail: JSON.stringify({ paused, notifications: harness.notifications }) }
+    }),
+  },
+  {
     name: "OMP agent_end evaluates idle after session_stop continuations and dispatches once",
     run: async () =>
       await withSandbox(async ({ projectDir, defaultAgentDir }) => {
