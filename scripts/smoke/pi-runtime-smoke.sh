@@ -851,7 +851,7 @@ NODE
     printf 'PASS: Pi %s native install, print-mode lifecycle, fork, resume and cleanup; RPC and TUI excluded\n' "$pi_version"
     return
   elif [[ "$pi_version" == "$CURRENT_PI_VERSION" ]]; then
-    env "${isolated_env[@]}" node "$ROOT_DIR/scripts/smoke/tool-turn.mjs" pi "$smoke_root" "$agent_dir"
+    env "${isolated_env[@]}" node "$ROOT_DIR/scripts/smoke/tool-turn.mjs" pi "$smoke_root" "$agent_dir" "$installed_package"
   fi
 
   local mock_server="$smoke_root/mock-server.mjs"

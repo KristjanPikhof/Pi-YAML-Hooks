@@ -2,7 +2,7 @@
 import assert from "node:assert/strict"
 import { execFile } from "node:child_process"
 import { once } from "node:events"
-import { existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs"
+import { cpSync, existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs"
 import { createServer } from "node:http"
 import path from "node:path"
 import { promisify } from "node:util"
@@ -13,6 +13,7 @@ assert.equal(path.resolve(process.env.HOME), path.resolve(root, "home"))
 assert.ok(path.resolve(agentDir).startsWith(`${path.resolve(root)}/`))
 const isPi = host === "pi"
 const lifecycleOnly = mode === "--lifecycle-only"
+const installedPackage = mode
 const cwd = path.join(root, "tool-turn")
 const config = path.join(cwd, `.${host}`, "hook")
 const debugLog = path.join(cwd, "hooks.ndjson")
@@ -71,6 +72,7 @@ const calls = lifecycleOnly ? [["read", { path: edited }]] : [
     ["bash", { command: 'resolve "Apply the fixture rewrite."' }],
   ],
 ]
+let activeCalls = calls
 const requests = []
 let testingTask = false
 function taskCall({ messages, tools }) {
@@ -89,7 +91,7 @@ const server = createServer(async (req, res) => {
   let body = ""
   req.setEncoding("utf8")
   for await (const chunk of req) body += chunk
-  const call = testingTask ? taskCall(JSON.parse(body)) : calls[requests.length]
+  const call = testingTask ? taskCall(JSON.parse(body)) : activeCalls[requests.length]
   requests.push(body)
   const id = `smoke-${requests.length}`
   const delta = call ? {
@@ -109,13 +111,14 @@ const smoke = {
   baseUrl: `http://127.0.0.1:${server.address().port}/v1`, api: "openai-completions", apiKey: "smoke-key",
   models: [{ id: "smoke-model", name: "Smoke Model", input: ["text"], reasoning: false, contextWindow: 128000, maxTokens: 4000 }],
 }
-async function runTurn(...sessionArgs) {
+const runTurn = (...sessionArgs) => runTurnIn(cwd, sessionArgs)
+async function runTurnIn(project, sessionArgs) {
   const args = isPi ? ["--provider", "smoke", "--model", "smoke-model"] : ["--no-title", "--no-lsp", "--model", "smoke/smoke-model"]
   const run = promisify(execFile)(host, [
     "--offline", "--session-dir", path.join(root, "tool-sessions"), ...sessionArgs, "--no-context-files",
-    "--tools", testingTask ? "read,task" : [...new Set(calls.map(([name]) => name))].join(","), ...args, "-p", "Check hook behavior",
+    "--tools", testingTask ? "read,task" : [...new Set(activeCalls.map(([name]) => name))].join(","), ...args, "-p", "Check hook behavior",
   ], {
-    cwd, timeout: 60000,
+    cwd: project, timeout: 60000,
     env: {
       PATH: process.env.PATH, HOME: process.env.HOME, USERPROFILE: process.env.HOME, TMPDIR: process.env.TMPDIR,
       ...(isPi ? {
@@ -127,7 +130,47 @@ async function runTurn(...sessionArgs) {
   })
   // Both CLIs read piped input until EOF before starting a turn.
   run.child.stdin.end()
-  await run
+  return run
+}
+
+function scenario(name, configData, tools, seed = {}) {
+  const project = path.join(root, name)
+  const dir = path.join(project, `.${host}`, "hook")
+  mkdirSync(dir, { recursive: true })
+  writeFileSync(path.join(dir, "hooks.yaml"), JSON.stringify(configData))
+  for (const [file, text] of Object.entries(seed)) writeFileSync(path.join(project, file), text)
+  requests.length = 0
+  testingTask = false
+  activeCalls = tools
+  return project
+}
+
+async function checkGuard() {
+  const pack = "examples/pre-tool-developer-guards"
+  const batch = isPi ? [] : [["edit", { input: edit("batch.ts").input + "\n" + edit(".env").input }]]
+  const project = scenario("guard", {
+    imports: [`../../${pack}/hooks.yaml`],
+    hooks: [{ event: "tool.before.*", actions: [
+      { bash: `if [ ! -f continued ]; then echo '{"tool_name":"edit","tool_args":{"unknown":"private-probe"}}' | node ${pack}/pre-tool-policy.mjs; fi` },
+      { bash: "touch continued" },
+    ] }],
+  }, [
+    ["edit", edit(".env")], ["write", { path: "credentials.json", content: "blocked" }],
+    ["edit", edit("safe.ts")], ...batch,
+  ], { ".env": "initial\n", "safe.ts": "initial\n", "batch.ts": "initial\n" })
+  cpSync(path.join(installedPackage, pack), path.join(project, pack), { recursive: true })
+  const { stderr } = await runTurnIn(project, [])
+  assert.equal((stderr.match(/Allowed edit without complete inspection/g) ?? []).length, 1)
+  assert.ok(!stderr.includes("private-probe") && existsSync(path.join(project, "continued")))
+  assert.equal(requests.length, activeCalls.length + 1)
+  for (const i of isPi ? [1, 2] : [1, 2, 4]) {
+    const reply = JSON.parse(requests[i]).messages.at(-1)
+    assert.match(JSON.stringify(reply.content), /Blocked (edit|write) to protected path/)
+  }
+  for (const file of [".env", "batch.ts"]) assert.equal(readFileSync(path.join(project, file), "utf8"), "initial\n")
+  assert.ok(!existsSync(path.join(project, "credentials.json")))
+  assert.equal(readFileSync(path.join(project, "safe.ts"), "utf8"), "edited\n")
+  console.log(`${host} packaged guard: protected files unchanged, safe edit applied, one nonblocking warning`)
 }
 
 const sessions = () => readFileSync(path.join(cwd, "sessions.tsv"), "utf8").trim().split("\n").map(line => line.split("\t"))
@@ -179,6 +222,7 @@ try {
     assert.deepEqual(trace("main"), events.filter(event => !event.startsWith("tool.")))
     console.log("omp task: parent and subagent scopes verified without session files")
   }
+  if (!lifecycleOnly) await checkGuard()
 } finally {
   server.closeAllConnections()
   server.close()
