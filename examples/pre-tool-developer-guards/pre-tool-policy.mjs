@@ -9,7 +9,7 @@ const CMD_START = String.raw`(?:^|[\s;&|\x60(])`
 
 const payload = JSON.parse(await readStdin())
 const packageInstallOnly = process.argv.includes("--package-install-only")
-const toolName = String(payload.tool_name ?? "")
+const toolName = String(payload.tool_name ?? (payload.event === "tool.before.edit" ? "edit" : ""))
 const toolArgs = isRecord(payload.tool_args) ? payload.tool_args : {}
 
 if (toolName === "bash") {
@@ -20,13 +20,30 @@ if (toolName === "bash") {
   }
 }
 
+let incomplete = payload._pi_hooks_truncated || toolArgs._pi_hooks_tool_args_truncated
+let targets = 0
+
 if (toolName === "write" || toolName === "edit") {
   checkPaths(toolArgs)
   if (toolName === "edit") {
     if (Array.isArray(toolArgs.edits)) {
-      for (const edit of toolArgs.edits) if (isRecord(edit)) checkPaths(edit)
+      const hasDefault = targets > 0
+      for (const edit of toolArgs.edits) {
+        const before = targets
+        if (isRecord(edit)) checkPaths(edit)
+        if (!isRecord(edit) || (!hasDefault && targets === before)) incomplete = true
+      }
     }
-    if (typeof toolArgs.input === "string") checkScript(toolArgs.input)
+    if ("input" in toolArgs) {
+      const before = targets
+      if (typeof toolArgs.input === "string") checkScript(toolArgs.input)
+      if (targets === before) incomplete = true
+    }
+    if (!targets || incomplete) {
+      // Exit 1 surfaces stderr through the nonblocking Bash diagnostic.
+      console.error("Allowed edit without complete inspection. Some target paths are unknown.")
+      process.exit(1)
+    }
   }
 }
 
@@ -41,6 +58,7 @@ function checkScript(input) {
   const sloppy = input.trimStart().startsWith("@@:open")
   for (const line of input.split(/\r?\n/)) {
     if (line.startsWith("@@:open ")) checkTarget(openPath(line.slice(8).trim()))
+    if (/^@@:open\s*$/.test(line)) incomplete = true
     if (sloppy) continue
     const patch = /^(?:\*\*\* (?:(?:Add|Update|Delete|Edit) File:|Move to:)|MV) (.*)$/.exec(line)
     const hashline = /^\[(.+)#[a-fA-F0-9]{4}\]$/.exec(line)
@@ -49,7 +67,12 @@ function checkScript(input) {
 }
 
 function checkTarget(target) {
-  if (typeof target === "string" && isProtectedPath(target)) {
+  if (typeof target !== "string" || !target.trim()) {
+    incomplete = true
+    return
+  }
+  targets++
+  if (isProtectedPath(target)) {
     block(`Blocked ${toolName} to protected path: ${target}`)
   }
 }

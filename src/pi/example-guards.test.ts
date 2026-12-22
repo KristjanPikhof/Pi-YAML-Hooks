@@ -5,6 +5,7 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { after, test } from "node:test"
 import { fileURLToPath } from "node:url"
+import { executeBashHook } from "../core/bash-executor.js"
 
 const cwd = mkdtempSync(join(tmpdir(), "hook-guard-"))
 after(() => rmSync(cwd, { force: true, recursive: true }))
@@ -41,4 +42,29 @@ test("guard checks both sides of moves and all members of mixed calls", () => {
   ]) assert.equal(guard(args).status, 2)
   assert.equal(guard({ path: "old", edits: [{ rename: "new" }] }).status, 0)
   assert.equal(guard({ input: "@@:open ok\n@@:find\nx\n@@:rep\nMV .env\n*** Move to: .env" }).status, 0)
+})
+
+test("unknown targets warn once without exposing the payload or bypassing known blocks", async () => {
+  for (const args of [
+    { input: "private-body" }, { input: "@@:open src/a\n@@:open" },
+    { edits: [{ path: "ok" }, {}] }, { _pi_hooks_tool_args_truncated: true },
+  ]) {
+    const result = guard(args)
+    assert.equal(result.status, 1)
+    assert.equal(result.stderr, "Allowed edit without complete inspection. Some target paths are unknown.\n")
+  }
+  assert.equal(guard({ input: '@@:open "incomplete\n@@:open .env' }).status, 2)
+  const messages: string[] = []
+  const original = console.error
+  try {
+    console.error = text => messages.push(text)
+    const context = { session_id: "s", cwd, event: "tool.before.edit", _pi_hooks_truncated: true }
+    const result = await executeBashHook({ command: `node "${script}"`, context, projectDir: cwd })
+    assert.equal(result.blocking, false)
+    assert.equal(messages.length, 1)
+    assert.match(messages[0], /Allowed edit without complete inspection/)
+    assert.doesNotMatch(messages[0], /command=|pre-tool-policy/)
+  } finally {
+    console.error = original
+  }
 })
