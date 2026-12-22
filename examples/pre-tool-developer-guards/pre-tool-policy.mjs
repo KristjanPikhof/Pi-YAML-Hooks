@@ -21,9 +21,28 @@ if (toolName === "bash") {
 }
 
 if (toolName === "write" || toolName === "edit") {
-  const filePath = String(toolArgs.path ?? toolArgs.filePath ?? toolArgs.file_path ?? toolArgs.file ?? "")
-  if (isProtectedPath(filePath)) {
-    block(`Blocked ${toolName} to protected path: ${filePath}`)
+  for (const target of [toolArgs.path, toolArgs.filePath, toolArgs.file_path, toolArgs.file]) {
+    checkTarget(target)
+  }
+  if (toolName === "edit" && typeof toolArgs.input === "string") {
+    for (const line of toolArgs.input.split("\n")) {
+      if (line.startsWith("@@:open ")) checkTarget(openPath(line.slice(8).trim()))
+    }
+  }
+}
+
+function checkTarget(target) {
+  if (typeof target === "string" && isProtectedPath(target)) {
+    block(`Blocked ${toolName} to protected path: ${target}`)
+  }
+}
+
+function openPath(raw) {
+  if (!raw.startsWith('"')) return raw
+  try {
+    return JSON.parse(raw)
+  } catch {
+    return undefined
   }
 }
 
