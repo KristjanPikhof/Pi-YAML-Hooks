@@ -201,6 +201,7 @@ async function checkPartialEdit() {
   console.log("omp mixed rejection: A edited, B unchanged, A only on " + events.join(", ") + ", B matches 0")
 }
 
+const files = row => (row.files ?? []).map(file => path.isAbsolute(file) ? path.relative(row.cwd, file) : file)
 const follow = path => ({ tool: { name: "read", args: { path } } })
 async function checkStartup(mode) {
   const project = scenario("startup-" + mode, { hooks: [
@@ -220,6 +221,27 @@ async function checkStartup(mode) {
   assert.equal(requests.findIndex(body => body.includes("active-marker")), requests.length - 1)
   assert.ok(!readFileSync(path.join(project, "hooks.ndjson"), "utf8").includes("startup-marker"))
   console.log(`${host} ${mode}: ${requests.length} requests, user first, active marker last, startup skipped once`)
+}
+
+async function checkIdle(mode) {
+  const project = scenario("idle-" + mode, { hooks: [
+    { event: "session.idle", actions: [record] },
+    { event: "session.idle", conditions: [{ matchesAnyPath: "marker.ts" }], actions: [follow("idle-marker")] },
+    { event: "session.deleted", actions: [follow("shutdown-marker"), record] },
+  ] }, [["write", { path: "marker.ts", content: "written" }]])
+  const { stdout, stderr } = await runTurnIn(project, mode === "json" ? ["--mode", "json"] : [])
+  if (mode === "json") stdout.trim().split("\n").forEach(line => JSON.parse(line))
+  assert.equal(requests.length, isPi ? 3 : 2)
+  assert.equal(requests.findIndex(body => body.includes("idle-marker")), isPi ? 2 : -1)
+  assert.ok(!requests.some(body => body.includes("shutdown-marker")))
+  assert.equal((stderr.match(/Skipped tool: on session.idle/g) ?? []).length, isPi ? 0 : 1)
+  const rows = readFileSync(path.join(project, "events.ndjson"), "utf8").trim().split("\n").map(JSON.parse)
+  assert.deepEqual(rows.map(row => [row.event, files(row)]), [
+    ["session.idle", ["marker.ts"]], ...isPi ? [["session.idle", []]] : [], ["session.deleted", []],
+  ])
+  const log = readFileSync(path.join(project, "hooks.ndjson"), "utf8")
+  assert.equal((log.match(/Tool action queued a follow-up prompt/g) ?? []).length, isPi ? 1 : 0)
+  console.log(`${host} ${mode}: idle ${isPi ? "delivered on request 3" : "skipped once"}, no shutdown send`)
 }
 
 const sessions = () => readFileSync(path.join(cwd, "sessions.tsv"), "utf8").trim().split("\n").map(line => line.split("\t"))
@@ -273,7 +295,12 @@ try {
   }
   if (!lifecycleOnly) await checkGuard()
   if (!lifecycleOnly && !isPi) await checkPartialEdit()
-  if (!lifecycleOnly) for (const mode of ["print", "json"]) await checkStartup(mode)
+  if (!lifecycleOnly) {
+    for (const mode of ["print", "json"]) {
+      await checkStartup(mode)
+      await checkIdle(mode)
+    }
+  }
 } finally {
   server.closeAllConnections()
   server.close()
@@ -290,7 +317,6 @@ assert.ok(existsSync(path.join(cwd, "@types/shell.ts")), "allowed bash did not r
 assert.equal(readFileSync(path.join(cwd, target), "utf8"), "written\n")
 assert.equal(readFileSync(path.join(cwd, edited), "utf8"), "edited\n")
 const events = name => rows.filter(row => row.event === name)
-const files = row => (row.files ?? []).map(file => path.isAbsolute(file) ? path.relative(row.cwd, file) : file)
 assert.equal(new Set(rows.map(row => row.session_id)).size, 1)
 assert.equal(rows[0].event, "session.created")
 assert.equal(rows.at(-1).event, "session.deleted")
