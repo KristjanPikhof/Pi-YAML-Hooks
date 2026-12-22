@@ -31,8 +31,8 @@ npm run compat:host-matrix
 
 The matrix verifies:
 
-- exact Pi SDK pairs `0.74.0`, `0.79.3`, `0.80.10`, `0.84.1`, `0.85.1`, `0.86.1`, and `1.10.0`
-- exact OMP SDK pairs `17.0.1`, `17.2.12`, `18.2.6`, and `19.6.0`
+- exact Pi SDK pairs `0.74.0`, `0.79.3`, `0.80.10`, `0.84.1`, `0.85.1`, `0.86.1`, `1.10.0`, and `1.11.0`
+- exact OMP SDK pairs `17.0.1`, `17.2.12`, `18.2.6`, `19.6.0`, and `19.8.8`
 - typecheck and all discovered internal tests for each row
 - OMP runtime smoke on every supported row
 - native package manifests, exports, packed files, cleanup, and lockfile drift
@@ -50,9 +50,11 @@ bash scripts/smoke/omp-runtime-smoke.sh
 
 These scripts verify native package discovery instead of manual extension paths. Together they cover config and trust paths, tool and lifecycle events, prompt behavior, diagnostics, UI degradation, TUI autocomplete, opt-in human bash interception, logs, package state, and cleanup.
 
-The Pi smoke defaults to `1.10.0`. It runs with a non-default agent directory, checks `--agent-dir` precedence on Pi `1.7` and later, and starts an isolated `--no-builtin-tools` process. It finds the package root from the CLI entry for npm-global and Homebrew installs. To check a different row, put the matching Pi CLI on `PATH` and set `PI_TARGET_VERSION`.
+At the default versions, both scripts also run `scripts/smoke/tool-turn.mjs`. A local server supplies the model responses. The installed CLI runs its own tools in a temporary project. The test checks prompt context, argument rewriting, blocked and allowed commands, headless confirmation denial, follow-up delivery, async actions and path filters. It compares writes and edits on disk with `file.changed` and `session.idle`, including a failed edit. It then forks the session and resumes the fork to check `scope` and session metadata. OMP also runs a `task` with `--no-session` to check subagent hooks. These tests need no provider credentials.
 
-The OMP smoke defaults to `19.6.0` (Bun `>=1.4.4`). The host matrix selects each OMP row with `OMP_EXPECTED_VERSION`. The isolated TUI skips onboarding and checks hook completion and refresh without linking a Pi TUI package.
+The Pi smoke defaults to `1.11.0`. It runs with a non-default agent directory, checks `--agent-dir` precedence on Pi `1.7` and later, and starts an isolated `--no-builtin-tools` process. It finds the package root from the CLI entry for npm-global and Homebrew installs. To check a different row, put the matching Pi CLI on `PATH` and set `PI_TARGET_VERSION`.
+
+The OMP smoke defaults to `19.8.8` (Bun `>=1.4.4`). The host matrix selects each OMP row with `OMP_EXPECTED_VERSION`. The isolated TUI skips onboarding and checks hook completion and refresh without linking a Pi TUI package.
 
 ## Widen compatibility claims
 

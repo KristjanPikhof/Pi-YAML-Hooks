@@ -28,7 +28,7 @@ hooks:
 | `event` | yes | Supported event name | Selects when the hook runs |
 | `actions` | yes | Non-empty action array | Runs actions in order |
 | `id` | no | Non-empty string | Gives overrides and logs a stable name |
-| `scope` | no | `all`, `main`, `child` | Filters the session lineage; default is `all` |
+| `scope` | no | `all`, `main`, `child` | Filters by session ancestry or host agent identity. Defaults to `all`. |
 | `conditions` | no | Condition array | Requires every condition to pass |
 | `action` | no | `stop`, `modify` | Accepted only on `tool.before.*` |
 | `async` | no | boolean or queue object | Runs supported bash-only hooks in a background queue |
@@ -40,6 +40,15 @@ The `event` and `actions` fields are not required on `{ override: id, disable: t
 
 Prefer `scope` for routing. `runIn: main` is rejected for non-bash actions and does not change a bash process's session context.
 
+### Which sessions match `scope: child`?
+
+Forks with a known parent match `child`, even after you resume them. Pi links to a parent session file. OMP can also store a parent ID. If the only link is an unreadable file and the extension has no cached parent, the session falls back to `main`.
+
+- Pi's example subagent extension starts a separate `pi --no-session` process without a parent link. Its hooks match `main`.
+- OMP events with `ctx.agent.kind: sub` match `child` even with `--no-session`. This includes advisor tool calls that share a session ID with the main agent. Older hosts without agent identity rely on the parent link.
+
+For guards that should apply everywhere, omit `scope` or set it to `all`. Each process must load the extension and trust the project hooks.
+
 ## Events
 
 | Event | When it runs | Notes |
@@ -49,12 +58,12 @@ Prefer `scope` for routing. `runIn: main` is rejected for non-bash actions and d
 | `tool.before.<name>` | Before the named tool | Tool names come from the host |
 | `tool.after.*` | After every tool result | Cannot block the completed tool |
 | `tool.after.<name>` | After the named tool result | May include changed paths for recognized mutation tools |
-| `file.changed` | After a recognized file mutation | Synthesized by the extension, after post-tool hooks |
-| `session.created` | At startup or a new session | Resume and fork signals are excluded |
+| `file.changed` | After a recognized file mutation | Runs before `tool.after.*` and `tool.after.<name>` for that result |
+| `session.created` | At startup or a new session | Starting a CLI on a saved session counts as startup. In-session resume and fork signals are excluded. |
 | `session.idle` | After the turn settles with no queued continuation | Collected file changes are available here |
 | `session.deleted` | During shutdown or session switch | Best-effort and deduplicated |
 
-Custom tool names work with exact and wildcard tool events. Built-in tool names are not a closed set.
+Validation and TUI autocomplete use the active host's built-in tool names, including optional tools such as Pi's `tool_search` and OMP's `video_read`. A suggestion does not guarantee that the tool is enabled in your session. Custom tool names work with exact and wildcard events, even if validation warns about an unfamiliar name.
 
 ### Prompt context
 
@@ -68,11 +77,19 @@ On Pi `0.86` and later, hook context is appended through the host's prompt secti
 
 ### File changes
 
-`file.changed` is synthesized from recognized mutation results. Stock Pi and OMP support direct `write` and `edit` calls plus mutation-shaped bash commands using `rm`, `git rm`, `mv`, `git mv`, `cp`, `git cp`, `touch`, or `mkdir`.
+For `write` and `edit`, the extension uses the path the host reports when available. Pi `1.11` can find a file under a different spelling, for example when the requested name contains a Unicode space. The edit patch supplies the actual filename. Pi paths keep a leading `@`, and local `file://` URLs become filesystem paths. On OMP, only successful entries in a multi-file edit contribute paths.
+
+For `bash`, the extension infers changes from commands using `rm`, `git rm`, `mv`, `git mv`, `cp`, `git cp`, `touch`, or `mkdir`. It does not watch the filesystem or verify each command's effect.
 
 Custom tools named `multiedit`, `patch`, or `apply_patch` can also provide mutation paths. Unknown and non-mutating tools are pathless.
 
-### Session deletion
+### Idle and shutdown
+
+Pi before `0.80.4` and OMP before `18.21.0` can still report a busy session during the final `agent_end`. On these versions, the extension treats a normal assistant stop with no queued messages as idle. Errors can trigger retries, so they do not count as a normal stop.
+
+OMP can pause a turn while it waits for a background task. The extension skips those pauses. For subagents that OMP identifies, it uses the final `agent_end` because OMP skips `session_stop`.
+
+Keep shutdown work short. OMP `19.8.8` allows two seconds for shutdown handlers. The extension waits up to 1.5 seconds for a running `session.idle` hook before starting `session.deleted`. The host can interrupt longer actions.
 
 `session.deleted` is a cleanup signal, not proof that a session was permanently removed. Duplicate switch and shutdown signals collapse into one dispatch. If the host supplies a reason, the extension forwards it as opaque telemetry. Do not match against a fixed reason list.
 
@@ -218,7 +235,7 @@ hooks:
 - A block wins. When the same call also blocks, the replacement is dropped and the tool does not run.
 - Revisions shallow-merge into the original arguments. Omitted fields remain unchanged; a supplied field replaces its entire value.
 - Wildcard hooks run before tool-specific hooks. Within each event bucket, hooks run in config order; patch aliases are combined in alias order. Later revisions overwrite earlier keys.
-- Pi `0.84` and later and OMP `18` and later apply the replacement. Older hosts run the original arguments and log a one-time skip.
+- Pi `0.84` and later and OMP `18` and later apply the replacement. Native installs use the running host's version, even when the plugin has no local copy of the SDK. Older hosts run the original arguments and log a one-time skip.
 - On OMP the revision is merged over the hook-facing arguments and returned as the execution input. OMP treats that return value as the raw tool input, so a tool whose hook-facing arguments carry derived fields (for example a hashline `edit`) can pass those fields through. Verify any `modify` hook on such a tool before trusting it.
 
 ## Async hooks

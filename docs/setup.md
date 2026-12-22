@@ -5,7 +5,7 @@
 - macOS or Linux
 - Node.js `>=22.19.0`
 - `bash` on `PATH`
-- Pi or OMP (OMP `19.6.0` requires Bun `>=1.4.4`)
+- Pi or OMP (OMP `19.8.8` requires Bun `>=1.4.4`)
 
 Windows is unsupported.
 

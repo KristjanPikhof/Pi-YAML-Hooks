@@ -91,7 +91,7 @@ Root files may import other YAML files. Global imports, package imports, and pro
 - Node.js `>=22.19.0`
 - `bash` on `PATH`
 
-The [compatibility matrix](./docs/maintaining.md#host-matrix) covers seven exact Pi SDK pairs and four OMP pairs, including Pi `1.10.0` and OMP `19.6.0`. Both passed native installation and runtime checks. OMP `19.6.0` requires Bun `>=1.4.4`. Windows is unsupported.
+The [compatibility matrix](./docs/maintaining.md#host-matrix) covers eight Pi SDK pairs and five OMP pairs. Native install and runtime tests target Pi `1.11.0` and OMP `19.8.8`. OMP `19.8.8` requires Bun `>=1.4.4`. Windows is unsupported.
 
 ## Documentation
 
