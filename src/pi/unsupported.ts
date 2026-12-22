@@ -187,6 +187,12 @@ export function collectUnsupportedDiagnostics(
         errors.push(...hookErrors)
       }
 
+      if (!hookErrors.length && !hook.event.startsWith("tool.before.") &&
+          hook.actions.some(action => "confirm" in action)) {
+        advisories.push(prefixWithSource(hook,
+          `${hook.event} has a confirm: action. Only tool.before.* can prevent a tool call. ` +
+          "Declining here skips the remaining actions in this hook."))
+      }
       advisories.push(...diagnoseToolActions(hook))
       advisories.push(...diagnoseScopeChild(hook, host))
       advisories.push(...diagnoseUnsupportedToolNameEvents(hook, host))

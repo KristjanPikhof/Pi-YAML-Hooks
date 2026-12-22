@@ -13,6 +13,24 @@ interface Case {
 }
 
 const cases: Case[] = [
+  ...[piHookPolicy, ompHookPolicy].map((policy): Case => ({
+    name: "confirm migration advice is per hook, excludes prompt contents and preserves hard errors",
+    policy,
+    yaml: `hooks:
+  - event: session.idle
+    actions: [{ confirm: { message: private } }, { confirm: { message: another } }]
+  - { event: tool.after.write, actions: [{ confirm: { message: private } }] }
+  - { event: tool.before.write, actions: [{ confirm: { message: private } }] }
+  - { event: user.prompt.submit, actions: [{ confirm: { message: private } }] }`,
+    check: ({ hooks, errors, advisories = [] }) => ({
+      ok: hooks.size === 3 && errors.length === 1 && !hooks.has("user.prompt.submit") &&
+        advisories.length === 2 && ["session.idle", "tool.after.write"].every((event, index) =>
+          advisories[index].includes(`/virtual/hooks.yaml#hooks[${index}]] ${event}`) &&
+          advisories[index].includes("tool.before.*") && advisories[index].includes("remaining actions") &&
+          !advisories[index].includes("private")),
+      detail: JSON.stringify({ errors, advisories }),
+    }),
+  })),
   ...[
     { host: "Pi", policy: piHookPolicy, names: ["codemode", "tool_search", "list_mcp_resources", "list_mcp_resource_templates", "read_mcp_resource"], foreign: "gitlab" },
     { host: "OMP", policy: ompHookPolicy, names: [
