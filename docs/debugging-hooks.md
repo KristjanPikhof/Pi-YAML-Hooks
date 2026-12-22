@@ -1,82 +1,63 @@
 # Debugging hooks
 
-Start with the running host, not a guessed path.
-
 ## Check loading and trust
 
-Run these inside Pi or OMP:
+Run these commands in the session where you expected the hook to fire:
 
 ```text
 /hooks-status
 /hooks-validate
 ```
 
-`/hooks-status` shows selected files, active hook counts, the repo or worktree trust anchor, trust store, and log path. `/hooks-validate` reports schema and import errors, including a valid project file skipped because it is untrusted.
+1. Check the selected file and trust store. If the file is missing, check the [directory search order](./setup.md#file-discovery). A nearer file can take precedence over a repository-wide one.
+2. Read any validation errors. The location `#hooks[0]` means the first entry. On a bad reload, the runtime can keep using earlier valid hooks even while validation reports errors in the new file.
+3. If the project is untrusted, review its scripts and imports. Run `/hooks-trust` only if you want to authorize that [repo or worktree](./setup.md#trust-project-hooks) in this profile.
+4. Trigger the event again. Editing YAML alone won't trigger `file.changed`; ask the agent to use a recognized tool.
 
-If a project file is skipped, run `/hooks-trust` in the same host and profile. Pi trust never authorizes OMP hooks, and OMP trust never authorizes Pi hooks.
+If the commands themselves are missing, check `pi list` or `omp plugin list` in the same profile. Restart the host after [installing or updating](./setup.md#install).
 
-## Read the structured log
+## Trace one hook
 
-Enable persistent debug logging when starting the host:
+Give the hook an `id`. Start the host with debug logging enabled, then reproduce the problem once:
 
 ```bash
 PI_YAML_HOOKS_DEBUG=1 pi
-PI_YAML_HOOKS_DEBUG=1 omp
+# Or, for the OMP profile named work:
+PI_YAML_HOOKS_DEBUG=1 omp --profile work
 ```
 
-Then use the active path from the host:
+`/hooks-tail-log` shows the log path and a shell command. Use `/hooks-tail-log --path` for the path alone or `/hooks-tail-log --follow` to follow the log. The default file is `logs/pi-yaml-hooks.ndjson` under the [active agent directory](./setup.md#create-a-hook-file). Setting `PI_YAML_HOOKS_LOG_FILE` overrides it.
 
-```text
-/hooks-tail-log
-/hooks-tail-log --path
-/hooks-tail-log --follow
-```
+Each line is one JSON record. Follow the event and session ID through these records:
 
-The default paths are:
-
-| Host | Log path |
+| Record | What it tells you |
 |---|---|
-| Pi default | `~/.pi/agent/logs/pi-yaml-hooks.ndjson` |
-| OMP default | `~/.omp/agent/logs/pi-yaml-hooks.ndjson` |
-| OMP named profile | `~/.omp/profiles/<profile>/agent/logs/pi-yaml-hooks.ndjson` |
+| `dispatch_event` | The runtime received the event. Check the exact tool name. |
+| `hook_match` or `hook_skip` | The hook matched or a filter excluded it. Look for `scope_mismatch`, `matchesAnyPath_failed` or `matchesAllPaths_no_paths`. |
+| `action_start` | The action started. If the next record is missing, check the timeout or whether the host exited. |
+| `action_result` | The action succeeded, failed, blocked a call or lacked a required host feature. |
 
-With a [custom Pi agent directory](./setup.md#pi), look under `<agent-dir>/logs/pi-yaml-hooks.ndjson`. An explicit `PI_YAML_HOOKS_LOG_FILE` overrides these paths.
-
-The packaged helper can filter an existing log:
+From the package or repository root, use the [log helper](../scripts/tail-hook-log.sh) with the path from the running session. Run one command at a time and press Ctrl+C to stop.
 
 ```bash
-./scripts/tail-hook-log.sh --file /path/to/pi-yaml-hooks.ndjson --hook my-hook
-./scripts/tail-hook-log.sh --file /path/to/pi-yaml-hooks.ndjson --event session.idle
-./scripts/tail-hook-log.sh --file /path/to/pi-yaml-hooks.ndjson --kind action_result --level info
-./scripts/tail-hook-log.sh --file /path/to/pi-yaml-hooks.ndjson --raw
+log=/path/from/hooks-tail-log
+bash scripts/tail-hook-log.sh --file "$log" --hook idle-notify
+bash scripts/tail-hook-log.sh --file "$log" --event session.idle
+bash scripts/tail-hook-log.sh --file "$log" --kind action_result --level info
+bash scripts/tail-hook-log.sh --file "$log" --raw
 ```
 
-The helper cannot infer a custom Pi agent directory or named OMP profile by itself. Pass `--file` or launch it through `/hooks-tail-log --follow`.
-
-## Interpret a trace
-
-Look for this sequence:
-
-1. `dispatch_event` shows that the host event reached the runtime.
-2. `hook_match` or `hook_skip` explains the condition and scope decision.
-3. `action_start` shows which action began.
-4. `action_result` records success, failure, blocking, or UI degradation.
-
-Common skip reasons include `scope_mismatch`, `matchesAnyPath_failed`, `matchesAllPaths_failed`, and the corresponding `*_no_paths` forms.
+Filtering and formatting require `jq`. Unfiltered `--raw` works without it. The helper waits for a missing file unless you pass `--no-wait`. Logs rotate at 10 MiB by default and keep one `.1` backup. Review logs for private data before sharing them and turn off debug logging when you're done. See [logging options](./setup.md#environment-variables).
 
 ## Common problems
 
-| Symptom | Check |
+| Symptom | What to check |
 |---|---|
-| No hooks load | Selected path, YAML shape, and `/hooks-validate` |
-| Project hooks are absent | Active host's trust store and repo or worktree anchor |
-| Path filter never matches | Whether the event has recognized changed paths |
-| Confirmation always rejects | Whether the current context exposes UI |
-| Notification or status is missing | `ctx.hasUI` and the matching UI capability |
-| Follow-up prompt is missing | Whether the captured session was replaced before delivery |
-| Edited hooks keep old behavior | Validation errors; invalid reloads preserve the last valid set |
-| Prompt context is missing | Bash exit status, stdout, truncation, and 64 KiB aggregate limit |
-
-UI support is capability-based. RPC may provide UI, while a headless context may not. Without UI, `notify` and `setStatus` degrade; `confirm` denies by default.
-
-The log rotates at 10 MiB by default and keeps one `.1` file. See the canonical [environment-variable table](./setup.md#environment-variables) for overrides.
+| The wrong hook runs in a fork | Check the [parent link or subagent identity](./hooks-reference.md#session-scope). A standalone Pi process can match `main`. |
+| A path condition never matches | Check `files` and `changes` on the event. Path filters use the destination for a rename and skip events without paths. See [file changes](./hooks-reference.md#file-changes). |
+| A guard lets a command through | A pre-tool Bash guard must exit `2` to block. Test the script with [sample input](../examples/pre-tool-developer-guards/README.md#test-without-running-a-command). Human `!` commands require [opt-in](./hooks-reference.md#optional-human-bash-interception). |
+| A rewrite has no effect | Check [host versions and the stdout format](./hooks-reference.md#rewriting-tool-arguments). Send diagnostics to stderr. |
+| The model misses context | Check that the turn has a user prompt and the hook exits `0` with nonempty stdout. Check truncation and the [64 KiB limit](./hooks-reference.md#prompt-context). |
+| Approval fails or a notification is missing | The host must expose the [matching UI method](./hooks-reference.md#host-ui-and-diagnostics). Headless confirmation denies by default. |
+| A follow-up never runs | `tool:` sends a request to the current matching session. A switch may prevent delivery, and the agent decides whether to act. |
+| Cleanup ran earlier than expected | A session switch can trigger `session.deleted`. Long work can outlast the [shutdown window](./hooks-reference.md#idle-and-shutdown). |
