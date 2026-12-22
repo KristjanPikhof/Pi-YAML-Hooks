@@ -83,11 +83,11 @@ Pi 0.86 and later supply a mutable prompt section for extensions. On older Pi ve
 `file.changed` comes from a tool result. Edits you make in another application won't trigger it.
 
 - Pi 1.11 keeps a leading `@` and Unicode spaces. If `edit` finds the file under another spelling, the extension uses the filename in the applied patch. It decodes local `file://` URLs into filesystem paths.
-- OMP can report the resolved path of a write or the operations it applied during an edit. For a multi-file edit, only successful entries contribute paths.
+- OMP can report the resolved path of a write or the operations it applied during an edit. If OMP applies `a.ts` and rejects `b.ts`, only `a.ts` reaches `file.changed`, `tool.after.*`, `tool.after.edit` and the next `session.idle`. A filter for `b.ts` misses all four. An edit with an error can still count if OMP reports an applied diff or changed contents.
 - OMP's `ast_edit` preview and a discarded preview contribute no paths. The tool that applies the edit (`ast_edit`, `resolve` or `bash`) reports the files it changed. If the preview went stale, only the files OMP says it updated count.
 - A failed `write` or `edit` without evidence of an applied change contributes no paths. The extension prefers reported results over conflicting request fields.
 
-For `bash`, the extension infers changes from commands using `rm`, `git rm`, `mv`, `git mv`, `cp`, `git cp`, `touch` or `mkdir`. A failed command can still produce a path. Shell scripts, redirects and other commands may change files without producing a path.
+For `bash`, the extension infers changes from commands using `rm`, `git rm`, `mv`, `git mv`, `cp`, `git cp`, `touch` or `mkdir`. For example, `rm absent.ts` can report `absent.ts` even when the file never existed. `echo hi > redirected.ts` writes a file but supplies no inferred path. Shell scripts can also change files without a matching event.
 
 For custom tools named `multiedit`, `patch`, or `apply_patch`, the extension uses successful entries in `details.perFileResults` when available. Otherwise it infers paths from successful calls only. Unknown and non-mutating tools are pathless.
 
