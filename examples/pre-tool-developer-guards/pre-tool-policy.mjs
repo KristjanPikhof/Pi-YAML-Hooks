@@ -67,11 +67,17 @@ function checkScript(input) {
       inUpdate = patch[2] === "Update"
       checkTarget(patch[3].trim())
     }
-    const move = /^(?:\*\*\* Move to:|MV)(?:\s+(.*))?$/.exec(line)
-    const hashline = /^\[(?:(.+)#[a-fA-F0-9]{4}|([^#]+))\]$/.exec(line)
-    if (move) checkTarget(openPath((move[1] ?? "").trim()))
-    if (hashline) checkTarget(openPath((hashline[1] ?? hashline[2]).trim()))
+    if (line.startsWith("*** Move to:")) checkTarget(line.slice(12).trim())
+    if (inUpdate) continue
+    const move = /^MV(?:\s+(.*))?$/.exec(line.trim())
+    const hashline = /^\[(?:(.+)#[a-fA-F0-9]{4}|([^#]+))\]$/.exec(line.trim())
+    if (move) checkTarget(hashlinePath(move[1] ?? ""))
+    if (hashline) checkTarget(hashlinePath(hashline[1] ?? hashline[2]))
   }
+}
+
+function hashlinePath(raw) {
+  return raw.trim().replace(/^(["'])(.*)\1$/, "$2")
 }
 
 function checkTarget(target) {
