@@ -1,10 +1,11 @@
 // Run only from the native smokes, after package discovery in their temporary HOME.
 import assert from "node:assert/strict"
-import { execFile } from "node:child_process"
+import { execFile, spawn } from "node:child_process"
 import { once } from "node:events"
 import { cpSync, existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs"
 import { createServer } from "node:http"
 import path from "node:path"
+import { createInterface } from "node:readline"
 import { promisify } from "node:util"
 
 const [host, root, agentDir, mode] = process.argv.slice(2)
@@ -113,21 +114,25 @@ const smoke = {
   models: [{ id: "smoke-model", name: "Smoke Model", input: ["text"], reasoning: false, contextWindow: 128000, maxTokens: 4000 }],
 }
 const runTurn = (...sessionArgs) => runTurnIn(cwd, sessionArgs)
+function launch(project) {
+  const options = isPi ? ["--provider", "smoke", "--model", "smoke-model"] : ["--no-title", "--no-lsp", "--model", "smoke/smoke-model"]
+  const args = ["--offline", "--session-dir", path.join(root, "tool-sessions"), "--no-context-files",
+    "--tools", testingTask ? "read,task" : [...new Set(activeCalls.map(([name]) => name))].join(","), ...options]
+  const env = {
+    PATH: process.env.PATH, HOME: process.env.HOME, USERPROFILE: process.env.HOME, TMPDIR: process.env.TMPDIR,
+    ...(isPi ? {
+      PI_CODING_AGENT_DIR: agentDir, npm_config_prefix: process.env.npm_config_prefix, NPM_CONFIG_PREFIX: process.env.NPM_CONFIG_PREFIX,
+    } : { OMP_PROFILE: process.env.OMP_PROFILE, OMP_SKIP_SETUP: "1" }),
+    PI_YAML_HOOKS_TRUST_PROJECT: "1",
+    PI_YAML_HOOKS_DEBUG: "1", PI_YAML_HOOKS_LOG_FILE: path.join(project, "hooks.ndjson"),
+  }
+  return { args, env }
+}
+
 async function runTurnIn(project, sessionArgs) {
-  const args = isPi ? ["--provider", "smoke", "--model", "smoke-model"] : ["--no-title", "--no-lsp", "--model", "smoke/smoke-model"]
-  const run = promisify(execFile)(host, [
-    "--offline", "--session-dir", path.join(root, "tool-sessions"), ...sessionArgs, "--no-context-files",
-    "--tools", testingTask ? "read,task" : [...new Set(activeCalls.map(([name]) => name))].join(","), ...args, "-p", "Check hook behavior",
-  ], {
-    cwd: project, timeout: 60000,
-    env: {
-      PATH: process.env.PATH, HOME: process.env.HOME, USERPROFILE: process.env.HOME, TMPDIR: process.env.TMPDIR,
-      ...(isPi ? {
-        PI_CODING_AGENT_DIR: agentDir, npm_config_prefix: process.env.npm_config_prefix, NPM_CONFIG_PREFIX: process.env.NPM_CONFIG_PREFIX,
-      } : { OMP_PROFILE: process.env.OMP_PROFILE, OMP_SKIP_SETUP: "1" }),
-      PI_YAML_HOOKS_TRUST_PROJECT: "1",
-      PI_YAML_HOOKS_DEBUG: "1", PI_YAML_HOOKS_LOG_FILE: path.join(project, "hooks.ndjson"),
-    },
+  const { args, env } = launch(project)
+  const run = promisify(execFile)(host, [...args, ...sessionArgs, "-p", "Check hook behavior"], {
+    cwd: project, timeout: 60000, env,
   })
   // Both CLIs read piped input until EOF before starting a turn.
   run.child.stdin.end()
@@ -244,6 +249,107 @@ async function checkIdle(mode) {
   console.log(`${host} ${mode}: idle ${isPi ? "delivered on request 3" : "skipped once"}, no shutdown send`)
 }
 
+async function rpc(project, answers, interact, extra = []) {
+  const { args, env } = launch(project)
+  const child = spawn(host, [...args, ...extra, "--mode", "rpc"], { cwd: project, env })
+  const closed = once(child, "close")
+  const frames = []
+  const dialogs = []
+  const invalid = []
+  const send = frame => child.stdin.write(JSON.stringify(frame) + "\n")
+  child.stderr.resume()
+  createInterface({ input: child.stdout }).on("line", line => {
+    let frame
+    try { frame = JSON.parse(line) } catch { invalid.push(line); return }
+    frames.push(frame)
+    if (frame.type === "extension_ui_request" && frame.method === "confirm") {
+      dialogs.push(frame.message)
+      const confirmed = answers.shift()
+      if (confirmed === "disconnect") child.stdin.end()
+      else send({ type: "extension_ui_response", id: frame.id, confirmed: confirmed === true })
+    }
+  })
+  const wait = async (label, check) => {
+    const until = Date.now() + 15000
+    while (Date.now() < until) {
+      const match = check()
+      if (match) return match
+      if (child.exitCode !== null) break
+      await new Promise(resolve => setTimeout(resolve, 20))
+    }
+    throw new Error(`${host} RPC missing ${label}: ${frames.map(f => f.type).slice(-12)}`)
+  }
+  let serial = 0
+  async function command(type, fields) {
+    const id = String(++serial)
+    send({ id, type, ...fields })
+    const reply = await wait(type, () => frames.find(f => f.type === "response" && f.id === id))
+    assert.ok(reply.success, `${type}: ${reply.error}`)
+    return reply.data
+  }
+  try {
+    const initial = await command("get_state")
+    await interact({ initial, command, wait, frames, dialogs })
+    if (!child.stdin.writableEnded) child.stdin.end()
+    await wait("clean EOF", () => child.exitCode !== null)
+    assert.deepEqual(await closed, [0, null])
+    assert.deepEqual(invalid, [])
+    return { dialogs, id: initial.sessionId }
+  } finally {
+    if (child.exitCode === null) child.kill("SIGKILL")
+    await closed
+  }
+}
+
+async function checkApproval() {
+  const confirm = message => ({ confirm: { message } })
+  const touch = file => ({ bash: `echo done >> ${file}` })
+  const project = scenario("approval", { hooks: [
+    { event: "session.created", actions: [confirm("startup"), touch("startup")] },
+    { event: "tool.before.write", actions: [confirm("before")] },
+    { event: "tool.after.write", actions: [confirm("after"), { bash: record.bash.replace("events.ndjson", "approved") }] },
+    { event: "tool.after.write", actions: [touch("independent")] },
+    { event: "session.deleted", actions: [confirm("shutdown"), touch("shutdown")] },
+    { event: "session.deleted", actions: [record] },
+  ] }, ["blocked", "kept", "allowed"].map(path => ["write", { path, content: "written" }]))
+  const { dialogs, id } = await rpc(project, [...(isPi ? [] : [true]), false, true, false, true, true], async ({ command, wait, frames }) => {
+    await command("prompt", { message: "Approval control" })
+    await wait("agent_end", () => frames.some(frame => frame.type === "agent_end"))
+    await command("get_state")
+  })
+  assert.deepEqual(dialogs, [...(isPi ? [] : ["startup"]), "before", "before", "after", "before", "after"])
+  const read = file => readFileSync(path.join(project, file), "utf8")
+  for (const file of ["blocked", "shutdown"]) assert.ok(!existsSync(path.join(project, file)))
+  assert.equal(existsSync(path.join(project, "startup")), !isPi)
+  assert.equal(read("kept"), "written")
+  assert.equal(read("allowed"), "written")
+  assert.deepEqual(files(JSON.parse(read("approved"))), ["allowed"])
+  assert.equal(read("independent"), "done\ndone\n")
+  const cleanup = JSON.parse(read("events.ndjson"))
+  assert.deepEqual([cleanup.event, cleanup.session_id], ["session.deleted", id])
+  console.log(`${host} RPC ${id} dialogs ${dialogs}, approved 1, independent 2, clean EOF`)
+}
+
+async function checkDisconnect() {
+  const confirm = message => [{ confirm: { message } }, { bash: "touch missed" }]
+  const project = scenario("disconnect", { hooks: [
+    { event: "session.created", actions: confirm("startup") },
+    { event: "tool.before.write", actions: confirm("before") },
+    { event: "session.idle", actions: confirm("idle") },
+    { event: "session.deleted", actions: [record] },
+  ] }, [["write", { path: "file", content: "test" }]])
+  const answers = isPi ? ["disconnect"] : [false, "disconnect"]
+  const { dialogs, id } = await rpc(project, answers, async ({ command, wait, dialogs }) => {
+    await command("prompt", { message: "write" })
+    await wait("pending confirmation", () => dialogs.includes("before"))
+  })
+  assert.deepEqual(dialogs, isPi ? ["before"] : ["startup", "before"])
+  for (const file of ["file", "missed"]) assert.ok(!existsSync(path.join(project, file)))
+  const cleanup = JSON.parse(readFileSync(path.join(project, "events.ndjson"), "utf8"))
+  assert.deepEqual([cleanup.event, cleanup.session_id], ["session.deleted", id])
+  console.log(`${host} RPC ${id} pending confirmation: EOF without approval, no file, one cleanup`)
+}
+
 const sessions = () => readFileSync(path.join(cwd, "sessions.tsv"), "utf8").trim().split("\n").map(line => line.split("\t"))
 writeFileSync(models, JSON.stringify({ providers: { smoke } }), { flag: "wx" })
 let rows
@@ -300,6 +406,8 @@ try {
       await checkStartup(mode)
       await checkIdle(mode)
     }
+    await checkApproval()
+    await checkDisconnect()
   }
 } finally {
   server.closeAllConnections()
