@@ -105,8 +105,6 @@ function getAddAutocompleteProvider(ui: unknown): ((factory: AutocompleteProvide
 }
 
 interface HookAutocompleteState {
-  readonly projectDir: string
-  readonly commandItems: readonly AutocompleteItem[]
   readonly hookIdItems: readonly AutocompleteItem[]
   readonly eventItems: readonly AutocompleteItem[]
   readonly configPathItems: readonly AutocompleteItem[]
@@ -117,7 +115,6 @@ interface CachedState {
   readonly projectDir: string
   readonly profileIdentity: string
   readonly envStateKey: string
-  readonly signature: string
   readonly watchedPaths: readonly string[]
   readonly watchFingerprint: string
   readonly state: HookAutocompleteState
@@ -159,14 +156,6 @@ function getOrComputeAutocompleteState(cwd: string): HookAutocompleteState {
   autocompleteInstrumentation?.onProjectResolution?.()
   const project = resolveProjectHookResolution({ projectDir, profile })
   const hostLabel = profile.kind === "omp" ? "OMP" : "Pi"
-  const signature = [
-    snapshot.signature,
-    profile.kind,
-    globalPath ?? "",
-    project?.projectConfigPath ?? "",
-    project?.trustFilePath ?? "",
-    project?.trusted ? "trusted" : "untrusted",
-  ].join("\0")
 
   const hookIds = new Map<string, AutocompleteItem>()
 
@@ -202,8 +191,6 @@ function getOrComputeAutocompleteState(cwd: string): HookAutocompleteState {
 
   const toolEvents = ["*", ...HOST_TOOL_NAMES[profile.kind]].flatMap(name => [`tool.before.${name}`, `tool.after.${name}`])
   const state: HookAutocompleteState = {
-    projectDir,
-    commandItems: HOOK_COMMANDS,
     hookIdItems: Array.from(hookIds.values()).sort(compareAutocompleteItems),
     eventItems: [...SESSION_HOOK_EVENTS, ...PROMPT_HOOK_EVENTS, ...toolEvents].map((event) => ({
       value: event,
@@ -227,7 +214,6 @@ function getOrComputeAutocompleteState(cwd: string): HookAutocompleteState {
     projectDir,
     profileIdentity,
     envStateKey,
-    signature,
     watchedPaths,
     watchFingerprint: computeStatFingerprint(watchedPaths),
     state,
@@ -323,7 +309,7 @@ function getHookSuggestions(
     // P3-5: command names use prefix matching so typing "/hooks-st" no longer
     // surfaces "/hooks-tail-log" via the substring "st" appearing inside
     // unrelated labels. Argument completions still use substring (see below).
-    return filterCommandItems(state.commandItems, tokenPrefix)
+    return filterCommandItems(HOOK_COMMANDS, tokenPrefix)
   }
 
   const command = commandMatch[1]
@@ -343,7 +329,7 @@ function getArgumentItems(state: HookAutocompleteState, command: string): readon
     case "/hooks-tail-log":
       return state.logItems
     case "/hooks-reload":
-      return state.commandItems
+      return HOOK_COMMANDS
     default:
       return []
   }
