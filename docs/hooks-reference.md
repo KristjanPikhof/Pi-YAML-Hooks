@@ -1,13 +1,10 @@
 # Hooks reference
 
-This page describes the YAML contract shared by Pi and OMP.
+Choose an [event](#events), narrow it with [scope](#session-scope) or [conditions](#conditions), then list the [actions](#actions) to run. For working configurations, see [examples](./examples.md). For file locations and trust, see [setup](./setup.md).
 
 ## File shape
 
 ```yaml
-imports:
-  - ./hooks.d
-
 hooks:
   - id: example
     event: file.changed
@@ -19,7 +16,7 @@ hooks:
       - notify: "Source changed"
 ```
 
-`hooks` must be an array. `imports` is optional and is covered in [Setup](./setup.md#import-hook-files). Active and replacement hooks need a non-empty `actions` array. A disable-only override does not. Each action entry must contain exactly one action key.
+Use one `hooks:` list per file. Each entry in `actions:` specifies one action. The singular `action:` field controls how a pre-tool hook handles the result. Add [imports](./setup.md#import-hook-files) at the top level to load other files first.
 
 ## Hook fields
 
@@ -38,16 +35,18 @@ hooks:
 
 The `event` and `actions` fields are not required on `{ override: id, disable: true }` entries.
 
-Prefer `scope` for routing. `runIn: main` is rejected for non-bash actions and does not change a bash process's session context.
+## Session scope
 
-### Which sessions match `scope: child`?
+For a guard that should apply everywhere, omit `scope` or use `all`. Each process must load the extension and trust the project hooks. `scope` filters events. `runIn: main` is only valid for Bash actions and leaves the process and session unchanged.
 
-Forks with a known parent match `child`, even after you resume them. Pi links to a parent session file. OMP can also store a parent ID. If the only link is an unreadable file and the extension has no cached parent, the session falls back to `main`.
+| Source of the event | Matching scope besides `all` |
+|---|---|
+| New top-level session | `main` |
+| Fork or resumed fork with a known parent | `child` |
+| Separate Pi process without a parent link, including Pi's example subagent | `main` |
+| OMP task or advisor identified by `ctx.agent.kind === "sub"`, even with `--no-session` | `child` for that event, even if the main session shares its ID |
 
-- Pi's example subagent extension starts a separate `pi --no-session` process without a parent link. Its hooks match `main`.
-- OMP events with `ctx.agent.kind: sub` match `child` even with `--no-session`. This includes advisor tool calls that share a session ID with the main agent. Older hosts without agent identity rely on the parent link.
-
-For guards that should apply everywhere, omit `scope` or set it to `all`. Each process must load the extension and trust the project hooks.
+Pi links to a parent session file. OMP can also store the parent's ID. If the only parent file is unreadable and no ancestry is cached, the session falls back to `main`. Older OMP versions without agent identity rely on the parent link. See [scope examples](./examples.md#run-only-in-main-or-child-sessions).
 
 ## Events
 
@@ -63,23 +62,29 @@ For guards that should apply everywhere, omit `scope` or set it to `all`. Each p
 | `session.idle` | After the turn settles with no queued continuation | Collected file changes are available here |
 | `session.deleted` | During shutdown or session switch | Best-effort and deduplicated |
 
-Validation and TUI autocomplete use the active host's built-in tool names, including optional tools such as Pi's `tool_search` and OMP's `video_read`. A suggestion does not guarantee that the tool is enabled in your session. Custom tool names work with exact and wildcard events, even if validation warns about an unfamiliar name.
+For a successful `write`, the order is `tool.before.*`, `tool.before.write`, `file.changed`, `tool.after.*`, then `tool.after.write`. A blocked call may have no result. A failed call can still produce `tool.after.*` without any changed files.
+
+Validation and terminal autocomplete use the host's built-in names, including optional tools such as Pi's `tool_search` and OMP's `video_read`. A suggested tool may be disabled in this session. Custom tools can match by name or wildcard even if validation warns about the name.
 
 ### Prompt context
 
-`user.prompt.submit` hooks run synchronously in config order. They accept only `bash` actions and cannot use `async` or `action: stop`.
+`user.prompt.submit` runs Bash actions synchronously in config order. Keep the commands fast and local. The prompt may contain private text.
 
 Each successful, non-empty stdout value becomes a system-context block for the current turn. Failed, timed-out, blocked, truncated, or empty output is ignored. The turn continues if a hook fails. Total accepted output is capped at 64 KiB per prompt; a block that does not fit is skipped in full.
 
 The input contains expanded text only. Hooks cannot rewrite or reject the prompt, inspect attachments, or identify whether the prompt came from TUI, RPC, or another extension. A Pi custom message can start a turn without a user prompt. In that case, hook awareness still applies, but `user.prompt.submit` does not run.
 
-On Pi `0.86` and later, hook context is appended through the host's prompt sections instead of replacing `systemPrompt`, which keeps the host's prompt cache warm. Older hosts, and Pi sessions where another extension has forced a full system prompt, receive the same blocks appended to the system prompt string.
+Pi 0.86 and later supply a mutable prompt section for extensions. On older Pi versions, or when another extension forces the full system prompt, the hook appends text to that rendered prompt. OMP receives additional blocks in its system prompt array.
 
 ### File changes
 
-For `write` and `edit`, the extension uses the path the host reports when available. Pi `1.11` can find a file under a different spelling, for example when the requested name contains a Unicode space. The edit patch supplies the actual filename. Pi paths keep a leading `@`, and local `file://` URLs become filesystem paths. On OMP, only successful entries in a multi-file edit contribute paths.
+`file.changed` comes from a tool result. Edits you make in another application won't trigger it.
 
-For `bash`, the extension infers changes from commands using `rm`, `git rm`, `mv`, `git mv`, `cp`, `git cp`, `touch`, or `mkdir`. It does not watch the filesystem or verify each command's effect.
+- Pi 1.11 keeps a leading `@` and Unicode spaces. If `edit` finds the file under another spelling, the extension uses the filename in the applied patch. It decodes local `file://` URLs into filesystem paths.
+- OMP can report the resolved path of a write or the operations it applied during an edit. For a multi-file edit, only successful entries contribute paths.
+- A failed `write` or `edit` without evidence of an applied change contributes no paths. The extension prefers reported results over conflicting request fields.
+
+For `bash`, the extension infers changes from commands using `rm`, `git rm`, `mv`, `git mv`, `cp`, `git cp`, `touch` or `mkdir`. A failed command can still produce a path. Shell scripts, redirects and other commands may change files without producing a path.
 
 Custom tools named `multiedit`, `patch`, or `apply_patch` can also provide mutation paths. Unknown and non-mutating tools are pathless.
 
@@ -89,13 +94,13 @@ Pi before `0.80.4` and OMP before `18.21.0` can still report a busy session duri
 
 OMP can pause a turn while it waits for a background task. The extension skips those pauses. For subagents that OMP identifies, it uses the final `agent_end` because OMP skips `session_stop`.
 
-Keep shutdown work short. OMP `19.8.8` allows two seconds for shutdown handlers. The extension waits up to 1.5 seconds for a running `session.idle` hook before starting `session.deleted`. The host can interrupt longer actions.
+The runtime collects changes until idle. When turns overlap, idle hooks for the same session run in order so the next hook can read the remaining changes. Before cleanup on shutdown or a switch, the extension waits up to 1.5 seconds for pending idle hooks. OMP 19.8.8 allows two seconds for shutdown handlers. The host can interrupt longer actions.
 
-`session.deleted` is a cleanup signal, not proof that a session was permanently removed. Duplicate switch and shutdown signals collapse into one dispatch. If the host supplies a reason, the extension forwards it as opaque telemetry. Do not match against a fixed reason list.
+`session.deleted` means the host is leaving a session. The saved session may still exist. Duplicate switch and shutdown signals normally trigger cleanup once. A host-supplied reason appears in debug logs only; hooks cannot filter on it.
 
 ## Conditions
 
-All conditions must pass.
+All conditions must pass. Use path filters on `file.changed`, `session.idle` or `tool.after.*` when the event supplies paths. A filter with no paths fails. For a rename, filters check the destination; the [Bash input](#bash-input) includes both paths.
 
 ### `matchesCodeFiles`
 
@@ -132,7 +137,7 @@ conditions:
   - matchesAllPaths: "**/*.ts"
 ```
 
-Path conditions work on `file.changed`, `session.idle`, and `tool.after.*` events that contain changed paths. Paths inside the project are normalized to project-relative paths with forward slashes. Absolute paths outside the project stay absolute.
+Globs use [Node's `path.matchesGlob`](https://nodejs.org/api/path.html#pathmatchesglobpath-pattern). The extension uses forward slashes and makes absolute paths under the event's cwd relative to that directory. Outside paths stay absolute. For example, when you start in `packages/app`, use `src/**` for `packages/app/src`.
 
 ## Actions
 
@@ -145,7 +150,9 @@ actions:
       timeout: 15000
 ```
 
-The short form is `bash: "command"`. Commands run through `bash -c` with a default 60-second timeout. JSON context is written to stdin, and stdout and stderr are captured separately.
+The short form is `bash: "command"`. Commands run through `bash -c` in the event's cwd. The action receives [JSON on stdin](#bash-input). Write results to stdout and diagnostic messages to stderr.
+
+`timeout` is in milliseconds. It defaults to 60,000. On OMP, synchronous Bash actions and confirmations share a 20-second deadline for the host event. A later action may have less time left. Shutdown has a [shorter deadline](#idle-and-shutdown).
 
 On `tool.before.*`, exit code `2` blocks the tool. Other non-zero codes report a failed hook but do not block. Timeout uses code `124`; a spawn failure uses `127`.
 
@@ -159,7 +166,7 @@ actions:
         command: "npm test"
 ```
 
-This sends the current Pi or OMP session a follow-up prompt asking it to use the named tool. It does not execute the tool and cannot target another session.
+The current matching Pi or OMP session receives a follow-up prompt asking it to use the named tool. The agent decides whether to run it. If you need a command to run directly, use `bash:`. A `tool:` action cannot target another session.
 
 On OMP `18` and later the follow-up is delivered as a non-interrupting `aside` at the next step boundary; older hosts queue it as a normal follow-up.
 
@@ -200,7 +207,7 @@ This writes a status entry keyed to the hook when the host exposes a status meth
 
 ## Blocking
 
-A hook can block only a `tool.before.*` event. Use a bash action that exits `2`, a rejected `confirm`, or `action: stop` with a blocking result.
+A hook can block only a `tool.before.*` call. Return exit code `2` from Bash or reject a `confirm` action. Put the reason on stderr so the agent can explain the block.
 
 ```yaml
 hooks:
@@ -211,7 +218,7 @@ hooks:
       - bash: "./scripts/check-command.sh"
 ```
 
-`action: stop` does not make a successful action block. It marks the hook's intended behavior; the action still needs to return a blocking result.
+`action: stop` still requires a blocking result. A successful script allows the tool to proceed. See the [guard example](./examples.md#block-a-destructive-command) for a complete command.
 
 ## Rewriting tool arguments
 
@@ -231,12 +238,12 @@ hooks:
 ```
 
 - `action: modify` is accepted only on `tool.before.*`, and it cannot be combined with `async`.
-- The stdout contract is an object with a top-level `tool_args` object. Empty stdout is ignored; invalid JSON, non-object JSON, or a non-object `tool_args` logs a warning and leaves the original arguments untouched.
+- Print a single JSON object with a `tool_args` object. Invalid output produces a warning. Empty output, failures, timeouts and truncated input or output leave the arguments alone.
 - A block wins. When the same call also blocks, the replacement is dropped and the tool does not run.
 - Revisions shallow-merge into the original arguments. Omitted fields remain unchanged; a supplied field replaces its entire value.
 - Wildcard hooks run before tool-specific hooks. Within each event bucket, hooks run in config order; patch aliases are combined in alias order. Later revisions overwrite earlier keys.
 - Pi `0.84` and later and OMP `18` and later apply the replacement. Native installs use the running host's version, even when the plugin has no local copy of the SDK. Older hosts run the original arguments and log a one-time skip.
-- On OMP the revision is merged over the hook-facing arguments and returned as the execution input. OMP treats that return value as the raw tool input, so a tool whose hook-facing arguments carry derived fields (for example a hashline `edit`) can pass those fields through. Verify any `modify` hook on such a tool before trusting it.
+- OMP treats the returned object as execution input. Some tools expose extra fields to hooks, such as a derived `path` for a hashline edit. Test the resulting tool call in a scratch project before relying on that rewrite.
 
 ## Async hooks
 
@@ -253,7 +260,7 @@ hooks:
 
 Async hooks accept only bash actions. They are not allowed on `tool.before.*`, `session.idle`, or `user.prompt.submit`.
 
-`async: true` creates a serialized queue per event and session. A named `group` lets hooks share a queue. `concurrency` must be a positive integer and applies to that group. The pending cap defaults to 1,000 per lane; excess work is dropped with a warning.
+`async: true` runs one job at a time per event and session. Give hooks the same `group` to share a queue within that session. `concurrency` requires a group and must be the same positive integer for every hook in it. The default is `1`. Each queue holds up to 1,000 pending jobs by default; the runtime drops excess jobs and logs a warning.
 
 The optional watchdog logs slow runs but does not cancel them. See `PI_YAML_HOOKS_ASYNC_WATCHDOG_MS` in [Setup](./setup.md#environment-variables).
 
@@ -299,16 +306,18 @@ Every bash action receives a JSON object on stdin:
 }
 ```
 
-Optional fields are `prompt`, `files`, `changes`, `tool_name`, and `tool_args`. `changes` entries use these shapes:
+`session_id`, `event` and `cwd` identify the dispatch. The optional fields are `prompt`, `files`, `changes`, `tool_name` and `tool_args`. A wildcard hook receives the wildcard event name; read `tool_name` for the actual tool. For example, `changes` can contain:
 
 ```json
-{ "operation": "create", "path": "src/new.ts" }
-{ "operation": "modify", "path": "src/index.ts" }
-{ "operation": "delete", "path": "src/old.ts" }
-{ "operation": "rename", "fromPath": "old.ts", "toPath": "new.ts" }
+[
+  { "operation": "create", "path": "src/new.ts" },
+  { "operation": "modify", "path": "src/index.ts" },
+  { "operation": "delete", "path": "src/old.ts" },
+  { "operation": "rename", "fromPath": "old.ts", "toPath": "new.ts" }
+]
 ```
 
-Before serialization, `tool_args` is redacted and capped at 64 KiB. The full stdin payload defaults to a 256 KiB cap. An oversized payload becomes a reduced placeholder with truncation metadata.
+The runtime redacts sensitive fields in `tool_args` and caps it at 64 KiB. The full stdin limit defaults to 256 KiB. If the payload is too large, the script receives reduced JSON with `_pi_hooks_truncated: true`. Check that flag and any required fields before making decisions. Treat the input as private even after redaction.
 
 ## Bash environment
 
@@ -323,11 +332,11 @@ Before serialization, `tool_args` is redacted and capped at 64 KiB. The full std
 | `PI_SESSION_FILE` | Session path returned by the host |
 | `PI_GIT_COMMON_DIR` | Shared Git directory when available |
 
-These four values come from the host event. If a tool result arrives after a session switch, it keeps the source session's values. On a successful OMP switch, `session.deleted` uses values captured before the switch. Missing values are unset. OMP may return a session path before the file exists.
+The host supplies `PI_MODEL`, `PI_PROVIDER`, `PI_REASONING_LEVEL` and `PI_SESSION_FILE` for each event. Missing values stay unset, even if your shell exported them. A late tool result keeps the source session's values. On an OMP switch, `session.deleted` uses the values captured before the switch. OMP may return a session path before the file exists.
 
 For example, a bash hook can use `printf '%s/%s\n' "${PI_PROVIDER:-unknown}" "${PI_MODEL:-unknown}"` to print the selected provider and model.
 
-Legacy `OPENCODE_*` aliases for existing context variables are also injected for compatibility. By default, the process inherits the host environment. Set `PI_YAML_HOOKS_ENV_ALLOWLIST` to restrict inherited variables; required hook context variables are always added. Inherited values for the four variables above are removed before the event values are set.
+The extension also sets legacy `OPENCODE_*` aliases for the project, worktree, session ID and Git common directory. By default, the process inherits the host environment. Use the [environment allowlist](./setup.md#environment-variables) to limit inherited variables.
 
 ## Optional human bash interception
 
@@ -346,7 +355,7 @@ It runs pre-bash hooks only. It does not emit `tool.after.*` or `file.changed`. 
 | Bash stdin | 256 KiB by default |
 | Bash stdout and stderr | 1 MiB each by default |
 | Bash timeout | 60 seconds by default |
-| Async pending work | 1,000 per lane by default |
+| Async pending work | 1,000 per queue by default |
 
 Configurable defaults are listed in [Setup](./setup.md#environment-variables).
 
