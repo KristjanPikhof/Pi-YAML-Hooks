@@ -327,12 +327,10 @@ const handleConfirm: ActionHandler = async ({
         action: actionType,
         details: { title: action.confirm.title, message: action.confirm.message, approved, timeout: remainingBudget },
       })
-      if (!approved) {
-        return { blocked: true, blockReason: "Blocked by user via confirm action" }
-      }
+      if (approved === true) return { blocked: false }
+      return { blocked: true, blockReason: "Blocked by user via confirm action" }
     } else {
-      console.warn(`[pi-yaml-hooks] confirm action skipped (host.confirm not implemented): ${action.confirm.message}`)
-      logger.warn("action_result", "Confirmation action skipped because host.confirm is unavailable.", {
+      logger.warn("action_result", "Confirmation denied because host.confirm is unavailable.", {
         cwd: projectDir,
         event,
         sessionId: sessionID,
@@ -354,7 +352,7 @@ const handleConfirm: ActionHandler = async ({
     })
     logHookFailure(event, sourceFilePath, error)
   }
-  return { blocked: false }
+  return { blocked: true, blockReason: "Blocked because confirmation is unavailable" }
 }
 
 const handleSetStatus: ActionHandler = async ({
@@ -470,7 +468,8 @@ const handleBash: ActionHandler = async ({
       files: context.files,
       changes: context.changes,
       tool_name: context.toolName,
-      tool_args: sanitizeToolArgsForSerialization(context.toolArgs),
+      tool_args: sanitizeToolArgsForSerialization(context.revision?.enabled && context.revision.args
+        ? { ...context.toolArgs, ...context.revision.args } : context.toolArgs),
     },
   })
 
@@ -541,7 +540,9 @@ const handleBash: ActionHandler = async ({
       })
       return { blocked: false }
     }
-    return parsed.toolArgs ? { blocked: false, toolArgs: parsed.toolArgs } : { blocked: false }
+    if (context.revision && parsed.toolArgs && Object.keys(parsed.toolArgs).length > 0) {
+      context.revision.args = { ...context.revision.args, ...parsed.toolArgs }
+    }
   }
 
   return { blocked: false }

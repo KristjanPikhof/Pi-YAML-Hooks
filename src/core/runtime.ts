@@ -81,6 +81,8 @@ export interface RuntimeActionContext {
   readonly changes?: readonly FileChange[]
   readonly toolName?: string
   readonly toolArgs?: Record<string, unknown>
+  /** Shared only by the wildcard and named hooks of one agent tool call. */
+  readonly revision?: { readonly enabled: boolean; args?: Record<string, unknown> }
   readonly sourceSessionID?: string
   readonly targetSessionID?: string
   readonly pathMatchContext?: PathMatchContext
@@ -97,8 +99,6 @@ export interface HookExecutionResult {
   readonly blockReason?: string
   readonly stopSession?: boolean
   readonly additionalContext?: readonly string[]
-  /** Replacement tool arguments contributed by `action: modify` hooks. */
-  readonly toolArgs?: Record<string, unknown>
 }
 
 export interface HookMatchDecision {
@@ -145,6 +145,7 @@ export interface CreateHooksRuntimeOptions {
   readonly initialWatchPaths?: readonly string[]
   readonly reloadDiscoveredHooks?: boolean
   readonly executeBash?: ExecuteBashHook
+  readonly toolArgsRewrite?: boolean
   readonly synchronousBashBudgetMs?: number
   readonly now?: () => number
   readonly configDiscovery?: Omit<HookConfigDiscoveryOptions, "projectDir">
@@ -407,7 +408,7 @@ export function createHooksRuntime(host: HostAdapter, options: CreateHooksRuntim
       }
 
       const toolArgs = eventOutput.args ?? {}
-      state.setPendingToolCall(eventInput.callID, sessionID, toolArgs)
+      const revision: NonNullable<RuntimeActionContext["revision"]> = { enabled: options.toolArgsRewrite !== false }
       logger.debug("dispatch_start", "Dispatching pre-tool hooks.", {
         cwd: projectDir,
         event: `tool.before.${eventInput.tool}`,
@@ -419,12 +420,12 @@ export function createHooksRuntime(host: HostAdapter, options: CreateHooksRuntim
       const result = await invokeDispatchToolHooks(activeHooks, "before", eventInput.tool, sessionID, {
         toolName: eventInput.tool,
         toolArgs,
+        revision,
         sessionMetadata: eventInput.sessionMetadata,
         synchronousBashBudget,
       })
 
       if (result.blocked) {
-        state.consumePendingToolCall(eventInput.callID)
         logger.warn("dispatch_end", "Pre-tool dispatch blocked the tool call.", {
           cwd: projectDir,
           event: `tool.before.${eventInput.tool}`,
@@ -438,17 +439,18 @@ export function createHooksRuntime(host: HostAdapter, options: CreateHooksRuntim
         throw new Error(result.blockReason ?? "Blocked by hook")
       }
 
-      // `action: modify` hooks surface replacement arguments here instead of
-      // blocking. A blocked call returns early above, so a revision is never
-      // applied alongside a block.
-      if (result.toolArgs && Object.keys(result.toolArgs).length > 0) {
-        eventOutput.modifiedArgs = result.toolArgs
+      // Unsupported hosts still receive the revision for the one-time warning.
+      // Guards and pending-call fallback must see only arguments that can run.
+      state.setPendingToolCall(eventInput.callID, sessionID,
+        revision.enabled && revision.args ? { ...toolArgs, ...revision.args } : toolArgs)
+      if (revision.args) {
+        eventOutput.modifiedArgs = revision.args
         logger.info("dispatch_end", "Pre-tool dispatch supplied replacement tool arguments.", {
           cwd: projectDir,
           event: `tool.before.${eventInput.tool}`,
           sessionId: sessionID,
           toolName: eventInput.tool,
-          details: { callID: eventInput.callID, argKeys: Object.keys(result.toolArgs) },
+          details: { callID: eventInput.callID, argKeys: Object.keys(revision.args) },
         })
       }
 

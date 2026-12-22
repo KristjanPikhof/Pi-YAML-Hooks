@@ -200,6 +200,7 @@ export function createRuntimeRegistry(pi: ExtensionAPI, capabilities: HostCapabi
       const synchronousBashBudgetMs = resolveSynchronousBashBudgetMs(getHookHostProfile().kind);
       const runtime = createHooksRuntime(host, {
         directory: cwd,
+        toolArgsRewrite: capabilities.toolArgsRewrite,
         hooks: loaded.hooks,
         initialSignature: loaded.signature,
         initialFiles: loaded.files,

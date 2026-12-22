@@ -124,6 +124,79 @@ const cases: Case[] = [
     },
   },
   {
+    name: "later actions and guards see cumulative rewrites; blocked calls never change host arguments",
+    run: async () => {
+      const seen: unknown[] = []
+      const runtime = createHooksRuntime(createFakeHost(), {
+        directory: "/repo",
+        hooks: parseHooksFile("hooks.yaml", `hooks:
+  - event: tool.before.*
+    action: modify
+    actions: [{ bash: redirect }, { bash: replace }]
+  - event: tool.before.write
+    action: modify
+    actions: [{ bash: protect }]
+  - event: tool.before.write
+    actions: [{ bash: guard }]`).hooks,
+        executeBash: async request => {
+          const args = request.context.tool_args
+          seen.push([args?.path, args?.content])
+          if (request.command === "guard" && args?.path === "protected") {
+            return { ...successfulBash(request), blocking: true, exitCode: 2, status: "blocked", stderr: "protected" }
+          }
+          const tool_args = request.command === "replace" ? { content: "updated" } : { path: request.command === "redirect" ? "next" : "protected" }
+          return { ...successfulBash(request), stdout: JSON.stringify({ tool_args }) }
+        },
+      })
+      const output = { args: { path: "original", content: "first" } }
+      await assert.rejects(runtime["tool.execute.before"]({ tool: "write", sessionID: "s", callID: "c" }, output), /protected/)
+      assert.deepEqual(seen, [["original", "first"], ["next", "first"], ["next", "updated"], ["protected", "updated"]])
+      assert.deepEqual(output, { args: { path: "original", content: "first" } })
+      return { ok: true }
+    },
+  },
+  {
+    name: "a result without arguments falls back to the effective input; human bash always checks the typed command",
+    run: async () => {
+      const seen: unknown[] = []
+      const runtime = createHooksRuntime(createFakeHost(), {
+        directory: "/repo",
+        hooks: parseHooksFile("hooks.yaml", `hooks:
+  - event: tool.before.*
+    action: modify
+    actions: [{ bash: rewrite }]
+  - event: tool.before.bash
+    actions: [{ bash: guard }]
+  - event: file.changed
+    actions: [{ bash: record }]`).hooks,
+        executeBash: async request => {
+          if (request.command === "rewrite") return { ...successfulBash(request), stdout: '{"tool_args":{"command":"touch new"}}' }
+          seen.push([request.context.tool_args?.command, request.context.files])
+          return successfulBash(request)
+        },
+      })
+      const input = { tool: "bash", sessionID: "s", callID: "c" }
+      await runtime["tool.execute.before"](input, { args: { command: "touch old" } })
+      await runtime["tool.execute.after"](input)
+      await runtime["user.bash.before"](input, { args: { command: "typed" } })
+      assert.deepEqual(seen, [["touch new", undefined], ["touch new", ["new"]], ["typed", undefined]])
+      return { ok: true }
+    },
+  },
+  {
+    name: "missing or throwing confirmation services deny pre-tool calls",
+    run: async () => {
+      const hooks = parseHooksFile("hooks.yaml", `hooks:
+  - event: tool.before.*
+    actions: [{ confirm: { message: "Approve?" } }]`).hooks
+      for (const confirm of [undefined, async () => { throw new Error("offline") }]) {
+        const runtime = createHooksRuntime({ ...createFakeHost(), confirm }, { directory: "/repo", hooks })
+        await assert.rejects(runtime["tool.execute.before"]({ tool: "write", sessionID: "s", callID: "c" }, {}), /confirm/i)
+      }
+      return { ok: true }
+    },
+  },
+  {
     name: "file.changed and tool.after receive the same event metadata",
     run: async () => {
       const hooks = parseHooksFile("/virtual/hooks.yaml", `hooks:

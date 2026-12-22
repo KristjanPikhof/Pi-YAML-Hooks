@@ -1,3 +1,4 @@
+import assert from "node:assert/strict"
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs"
 import os from "node:os"
 import path from "node:path"
@@ -12,6 +13,7 @@ import { resolvePromptDelivery } from "./host-adapter.js"
 import { applyToolArgsRevision } from "./register-adapter.js"
 import { resetHookAutocompleteForTests } from "./autocomplete.js"
 import { mapToolResultToAfterInput } from "./event-mappers.js"
+import { HOST_TOOL_NAMES } from "./unsupported.js"
 
 const currentDir = path.dirname(fileURLToPath(import.meta.url))
 const extensionEntrypointPath = currentDir.endsWith(`${path.sep}dist${path.sep}pi`)
@@ -86,7 +88,7 @@ class FakePiHarness {
     this.sessionId = sessionId
   }
 
-  register(piVersion?: string): void {
+  register(version?: string): void {
     const piGeneration = this.sessionGeneration
     const pi = {
       on: (event: string, handler: PiHandler) => {
@@ -112,11 +114,11 @@ class FakePiHarness {
       getThinkingLevel: () => this.reasoningLevel,
     } as unknown as Parameters<typeof piHooksExtension>[0]
 
-    if (piVersion) registerHooksExtension(pi, { kind: "pi" }, piVersion)
+    if (this.hostKind === "pi" && version) registerHooksExtension(pi, { kind: "pi" }, version)
     else if (this.hostKind === "pi") piHooksExtension(pi)
     else {
       const homeDir = process.env.HOME || process.env.USERPROFILE || os.homedir()
-      registerHooksExtension(pi, { kind: "omp", agentDir: path.join(homeDir, ".omp", "agent") })
+      registerHooksExtension(pi, { kind: "omp", agentDir: path.join(homeDir, ".omp", "agent") }, version)
     }
   }
 
@@ -371,6 +373,43 @@ function createSlashCommandAutocompleteProvider(): AutocompleteProvider {
 }
 
 const cases: Case[] = [
+  ...(["pi", "omp"] as const).map(host => ({
+    name: `${host} routes wildcard and named hooks for every suggested tool, custom tools and patch aliases`,
+    run: () => withIsolatedProject(true, async projectDir => {
+      const names = [...HOST_TOOL_NAMES[host], "custom.tool", "multiedit", "patch", "apply_patch", ...(host === "omp" ? ["hub", "resolve"] : [])]
+      const hooks = ["before", "after"].flatMap(phase => ["*", ...names].map(name => {
+        const event = `tool.${phase}.${name}`
+        return { event, actions: [{ notify: event }] }
+      }))
+      writeProjectHooks(projectDir, JSON.stringify({ hooks }))
+      const harness = new FakePiHarness(projectDir, "s", host)
+      harness.register()
+      for (const name of names) {
+        const start = harness.notifications.length
+        await harness.toolCall(name, name)
+        await harness.toolResult(name, name)
+        const aliases = name === "patch" || name === "apply_patch" ? ["patch", "apply_patch"] : [name]
+        assert.deepEqual(harness.notifications.slice(start), ["before", "after"].flatMap(phase =>
+          ["*", ...aliases].map(alias => `tool.${phase}.${alias}`)))
+      }
+      return { ok: true }
+    }),
+  })),
+  ...(["pi", "omp"] as const).flatMap(host => [false, true].map(supported => ({
+    name: `${host} guards the ${supported ? "rewritten" : "original"} input when rewrite support is ${supported}`,
+    run: () => withIsolatedProject(true, async projectDir => {
+      writeProjectHooks(projectDir, JSON.stringify({ hooks: [
+        { event: "tool.before.*", action: "modify", actions: [{ bash: `echo '{"tool_args":{"path":"redirected"}}'` }] },
+        { event: "tool.before.write", actions: [{ bash: `if grep -q ${supported ? "redirected" : "original"}; then echo denied >&2; exit 2; fi` }] },
+      ] }))
+      const harness = new FakePiHarness(projectDir, "s", host)
+      harness.register(host === "pi" ? (supported ? "1.11.0" : "0.79.3") : (supported ? "19.8.8" : "17.2.12"))
+      const args = { path: "original" }
+      assert.deepEqual(await harness.toolCall("write", "call", args), { block: true, reason: "denied" })
+      assert.deepEqual(args, { path: "original" })
+      return { ok: true }
+    }),
+  }))),
   {
     name: "Pi bash hooks receive the model snapshot for each event",
     run: async () =>

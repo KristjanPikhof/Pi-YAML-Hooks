@@ -55,7 +55,6 @@ export async function dispatchToolHooks(
   context: RuntimeActionContext,
   globMatcher: GlobMatcher = defaultGlobMatcher,
 ): Promise<HookExecutionResult> {
-  const toolArgs: Record<string, unknown> = {}
   const wildcardResult = await dispatchHooks(
     hooks,
     state,
@@ -74,9 +73,6 @@ export async function dispatchToolHooks(
   )
   if (wildcardResult.blocked) {
     return wildcardResult
-  }
-  if (wildcardResult.toolArgs) {
-    Object.assign(toolArgs, wildcardResult.toolArgs)
   }
 
   // P1-14 fix: when a tool has multiple alias names (e.g. apply_patch resolves
@@ -121,15 +117,9 @@ export async function dispatchToolHooks(
     if (result.blocked) {
       return result
     }
-    if (result.toolArgs) {
-      Object.assign(toolArgs, result.toolArgs)
-    }
   }
 
-  return {
-    blocked: false,
-    ...(Object.keys(toolArgs).length > 0 ? { toolArgs } : {}),
-  }
+  return { blocked: false }
 }
 
 function collectUniqueHooksAcrossAliases(
@@ -206,7 +196,6 @@ export async function dispatchHooks(
 
   async function run(): Promise<HookExecutionResult> {
     const additionalContext: string[] = []
-    const toolArgs: Record<string, unknown> = {}
     for (const hook of hooksForEvent) {
       const result = await executeHook(
         hook,
@@ -223,9 +212,6 @@ export async function dispatchHooks(
         globMatcher,
       )
       additionalContext.push(...(result.additionalContext ?? []))
-      if (result.toolArgs) {
-        Object.assign(toolArgs, result.toolArgs)
-      }
       if (result.blocked) {
         return { ...result, ...(additionalContext.length > 0 ? { additionalContext } : {}) }
       }
@@ -234,10 +220,8 @@ export async function dispatchHooks(
     return {
       blocked: false,
       ...(additionalContext.length > 0 ? { additionalContext } : {}),
-      ...(Object.keys(toolArgs).length > 0 ? { toolArgs } : {}),
     }
   }
-
 }
 
 async function executeHook(
@@ -393,7 +377,6 @@ async function executeHook(
   }
 
   const additionalContext: string[] = []
-  const toolArgs: Record<string, unknown> = {}
   for (const action of hook.actions) {
     const result = await executeAction(
       action,
@@ -411,9 +394,6 @@ async function executeHook(
       actionRecursionGuards,
     )
     additionalContext.push(...(result.additionalContext ?? []))
-    if (result.toolArgs) {
-      Object.assign(toolArgs, result.toolArgs)
-    }
     if (result.blocked && options.canBlock) {
       logger.warn("hook_block", "Hook action blocked event execution.", {
         cwd: projectDir,
@@ -427,7 +407,6 @@ async function executeHook(
         ...result,
         ...(hook.action === "stop" ? { stopSession: true } : {}),
         ...(additionalContext.length > 0 ? { additionalContext } : {}),
-        ...(Object.keys(toolArgs).length > 0 ? { toolArgs } : {}),
       }
     }
   }
@@ -435,7 +414,6 @@ async function executeHook(
   return {
     blocked: false,
     ...(additionalContext.length > 0 ? { additionalContext } : {}),
-    ...(Object.keys(toolArgs).length > 0 ? { toolArgs } : {}),
   }
 }
 
