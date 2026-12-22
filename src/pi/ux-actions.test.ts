@@ -235,6 +235,30 @@ const runtimeCases: RuntimeCase[] = [
     },
   },
   {
+    name: "YAML clears the same host status slot with an explicit empty string in either form",
+    run: async () => {
+      const updates: Array<[string, string | undefined]> = []
+      const host = createHostAdapter({} as never, "/tmp", () => undefined, () => ({
+        hasUI: true,
+        ui: { setStatus: (key: string, text?: string) => updates.push([key, text]) },
+      } as never))
+      const parse = (setStatus: unknown) => parseHooksFile("hooks.yaml", JSON.stringify({ hooks: [
+        { id: "build", event: "session.idle", actions: [{ setStatus: "busy" }, { setStatus }] },
+      ] }))
+      for (const invalid of [null, " ", {}, { text: false }, { text: " " }]) {
+        if (!parse(invalid).errors.length) return { ok: false, detail: `accepted ${JSON.stringify(invalid)}` }
+      }
+      for (const clear of ["", { text: "" }]) {
+        const { hooks, errors } = parse(clear)
+        if (errors.length) return { ok: false, detail: errors[0].message }
+        const runtime = createHooksRuntime(host, { directory: "/tmp", hooks })
+        await runtime.event({ event: { type: "session.idle", properties: { sessionID: "s1" } } })
+      }
+      return { ok: updates.length === 4 && updates.every(([key, text], i) =>
+        key === "pi-yaml-hooks:build" && text === (i % 2 ? undefined : "busy")) }
+    },
+  },
+  {
     name: "setStatus uses stable per-hook keys so hooks in one file do not collide",
     run: async () => {
       const { host, records } = createFakeHost()

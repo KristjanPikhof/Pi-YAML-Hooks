@@ -204,9 +204,11 @@ actions:
 ```yaml
 actions:
   - setStatus: "Checking changes"
+  - bash: "git diff --check"
+  - setStatus: ""
 ```
 
-This writes a status entry keyed to the hook when the host exposes a status method. Without that method, it logs a degradation and continues.
+Each hook has its own status entry. Use `setStatus: ""` or `setStatus: { text: "" }` in the same hook to clear it. A missing value or a string of spaces is invalid. If the host has no status method, the action logs a warning and continues.
 
 ### Unsupported `command`
 
