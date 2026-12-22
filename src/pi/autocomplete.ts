@@ -12,6 +12,7 @@ import { loadDiscoveredHooksSnapshot } from "../core/load-hooks.js"
 import { getHookHostProfile } from "../core/host-profile.js"
 import { PROMPT_HOOK_EVENTS, SESSION_HOOK_EVENTS } from "../core/types.js"
 import { getPiHooksLogFilePath } from "../core/logger.js"
+import { HOST_TOOL_NAMES } from "./unsupported.js"
 
 const HOOK_COMMANDS = [
   {
@@ -40,25 +41,6 @@ const HOOK_COMMANDS = [
     description: "Show hook log location and tail command",
   },
 ] as const satisfies readonly AutocompleteItem[]
-
-const TOOL_HOOK_EVENTS = [
-  "tool.before.*",
-  "tool.after.*",
-  "tool.before.bash",
-  "tool.after.bash",
-  "tool.before.read",
-  "tool.after.read",
-  "tool.before.edit",
-  "tool.after.edit",
-  "tool.before.write",
-  "tool.after.write",
-  "tool.before.grep",
-  "tool.after.grep",
-  "tool.before.find",
-  "tool.after.find",
-  "tool.before.ls",
-  "tool.after.ls",
-] as const
 
 const LOG_OPTION_ITEMS: AutocompleteItem[] = [
   { value: "--follow", label: "--follow", description: "Spawn scripts/tail-hook-log.sh in follow mode" },
@@ -218,11 +200,12 @@ function getOrComputeAutocompleteState(cwd: string): HookAutocompleteState {
 
   const logFilePath = getPiHooksLogFilePath()
 
+  const toolEvents = ["*", ...HOST_TOOL_NAMES[profile.kind]].flatMap(name => [`tool.before.${name}`, `tool.after.${name}`])
   const state: HookAutocompleteState = {
     projectDir,
     commandItems: HOOK_COMMANDS,
     hookIdItems: Array.from(hookIds.values()).sort(compareAutocompleteItems),
-    eventItems: [...SESSION_HOOK_EVENTS, ...PROMPT_HOOK_EVENTS, ...TOOL_HOOK_EVENTS].map((event) => ({
+    eventItems: [...SESSION_HOOK_EVENTS, ...PROMPT_HOOK_EVENTS, ...toolEvents].map((event) => ({
       value: event,
       label: event,
       description: "pi-yaml-hooks event name",
