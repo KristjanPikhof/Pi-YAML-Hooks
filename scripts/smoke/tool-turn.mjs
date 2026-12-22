@@ -101,7 +101,9 @@ async function runTurn(...sessionArgs) {
     cwd, timeout: 60000,
     env: {
       PATH: process.env.PATH, HOME: process.env.HOME, USERPROFILE: process.env.HOME, TMPDIR: process.env.TMPDIR,
-      ...(isPi ? { PI_CODING_AGENT_DIR: agentDir } : { OMP_PROFILE: process.env.OMP_PROFILE, OMP_SKIP_SETUP: "1" }),
+      ...(isPi ? {
+        PI_CODING_AGENT_DIR: agentDir, npm_config_prefix: process.env.npm_config_prefix, NPM_CONFIG_PREFIX: process.env.NPM_CONFIG_PREFIX,
+      } : { OMP_PROFILE: process.env.OMP_PROFILE, OMP_SKIP_SETUP: "1" }),
       PI_YAML_HOOKS_TRUST_PROJECT: "1",
     },
   })

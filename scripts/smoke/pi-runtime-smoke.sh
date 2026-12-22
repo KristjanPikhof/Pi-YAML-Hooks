@@ -126,10 +126,12 @@ Pi settings. The package must appear in both \`pi list\` and
 \`$agent_dir/settings.json\`.
 
 \`\`\`bash
-HOME="$isolated_home" USERPROFILE="$isolated_home" npm_config_cache="$smoke_dir/npm-cache" npm pack --pack-destination "$smoke_dir/artifact"
-HOME="$isolated_home" USERPROFILE="$isolated_home" PI_CODING_AGENT_DIR="$agent_dir" \\
-  pi install "npm:pi-yaml-hooks@file:$smoke_dir/artifact/<packed-tarball>.tgz"
-HOME="$isolated_home" USERPROFILE="$isolated_home" PI_CODING_AGENT_DIR="$agent_dir" pi list
+smoke_env=(HOME="$isolated_home" USERPROFILE="$isolated_home" PI_CODING_AGENT_DIR="$agent_dir"
+  npm_config_cache="$smoke_dir/npm-cache" npm_config_prefix="$smoke_dir/npm-prefix" NPM_CONFIG_PREFIX="$smoke_dir/npm-prefix")
+env "\${smoke_env[@]}" npm pack --pack-destination "$smoke_dir/artifact"
+[[ "\$(env "\${smoke_env[@]}" npm root -g)" == "$smoke_dir/npm-prefix/lib/node_modules" ]] &&
+  env "\${smoke_env[@]}" pi install "npm:pi-yaml-hooks@file:$smoke_dir/artifact/<packed-tarball>.tgz"
+env "\${smoke_env[@]}" pi list
 \`\`\`
 
 Start Pi from \`$project_dir\` first without a trust entry and confirm that the
@@ -139,8 +141,7 @@ project hook file is rejected. Run \`/hooks-trust\`, restart Pi, then exercise
 
 \`\`\`bash
 cd "$project_dir"
-HOME="$isolated_home" USERPROFILE="$isolated_home" PI_CODING_AGENT_DIR="$agent_dir" \\
-PI_YAML_HOOKS_DEBUG=1 PI_YAML_HOOKS_ENABLE_USER_BASH=1 pi --offline
+env "\${smoke_env[@]}" PI_YAML_HOOKS_DEBUG=1 PI_YAML_HOOKS_ENABLE_USER_BASH=1 pi --offline
 \`\`\`
 
 Record tool before/after/file.changed events, session lifecycle events, prompt
@@ -643,6 +644,8 @@ run_automated() {
     PI_CODING_AGENT_DIR="$agent_dir"
     npm_config_cache="$smoke_root/npm-cache"
     npm_config_userconfig="$smoke_root/npmrc"
+    npm_config_prefix="$smoke_root/npm-prefix"
+    NPM_CONFIG_PREFIX="$smoke_root/npm-prefix"
     npm_config_global=false
     NPM_CONFIG_GLOBAL=false
   )
@@ -710,6 +713,8 @@ NODE
   local install_out="$transcript_dir/pi-install.txt"
   (
     cd "$project_dir"
+    # Pi 0.74 runs npm install -g even with a custom agent directory.
+    [[ "$(env "${isolated_env[@]}" npm root -g)" == "$smoke_root/npm-prefix/lib/node_modules" ]] || fail "npm global root escaped smoke directory"
     env "${isolated_env[@]}" "$pi_bin" install "$package_source"
   ) > "$install_out" 2>&1
   assert_contains "$install_out" "Installed $package_source"
