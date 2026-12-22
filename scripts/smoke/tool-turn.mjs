@@ -313,6 +313,8 @@ async function checkApproval() {
     { event: "session.deleted", actions: [record] },
   ] }, ["blocked", "kept", "allowed"].map(path => ["write", { path, content: "written" }]))
   const { dialogs, id } = await rpc(project, [...(isPi ? [] : [true]), false, true, false, true, true], async ({ command, wait, frames }) => {
+    await command("prompt", { message: "/hooks-validate" })
+    await wait("validation", () => frames.some(frame => JSON.stringify(frame).includes("Active hooks are valid")))
     await command("prompt", { message: "Approval control" })
     await wait("agent_end", () => frames.some(frame => frame.type === "agent_end"))
     await command("get_state")

@@ -32,7 +32,7 @@ import {
   loadHooksFile,
   summarizeHookSources,
 } from "../core/load-hooks.js"
-import { sendHookDiagnostics } from "./diagnostics.js"
+import { logHookMessage, sendHookDiagnostics } from "./diagnostics.js"
 
 export function registerCommands(pi: ExtensionAPI): void {
   pi.registerCommand("hooks-status", {
@@ -198,8 +198,7 @@ export function registerCommands(pi: ExtensionAPI): void {
       if (ctx.hasUI) {
         ctx.ui.notify(message, "info")
       } else {
-        // eslint-disable-next-line no-console
-        console.info(`[pi-yaml-hooks] ${message}`)
+        logHookMessage(ctx, `[pi-yaml-hooks] ${message}`)
       }
       await ctx.reload()
     },
@@ -407,8 +406,7 @@ function notifyCommand(
   if (notifyUi && ctx.hasUI) {
     ctx.ui.notify(message, level)
   }
-  // eslint-disable-next-line no-console
-  console.info(`[pi-yaml-hooks] ${message}`)
+  logHookMessage(ctx, `[pi-yaml-hooks] ${message}`)
 }
 
 
