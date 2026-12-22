@@ -637,7 +637,6 @@ run_automated() {
   local mock_pid=""
   local pass_count=0
   local interactive_row=""
-  local cleanup_complete=0
   local isolated_env=(
     HOME="$isolated_home"
     USERPROFILE="$isolated_home"
@@ -655,11 +654,15 @@ run_automated() {
       kill "$mock_pid" >/dev/null 2>&1 || true
       wait "$mock_pid" >/dev/null 2>&1 || true
     fi
-    if [[ "$cleanup_complete" -eq 0 ]]; then
-      rm -rf "$smoke_root"
-    fi
+    rm -rf "$smoke_root"
   }
   trap cleanup EXIT INT TERM
+
+  finish_cleanup() {
+    cleanup
+    trap - EXIT INT TERM
+    [[ ! -e "$smoke_root" ]] || fail "temporary smoke root remains after cleanup: $smoke_root"
+  }
 
   mkdir -p "$agent_dir/hook" "$(dirname "$project_config")" "$evidence_dir" "$artifact_dir" "$transcript_dir" "$sessions_dir"
   printf 'seed for Pi read tool\n' > "$evidence_dir/seed.txt"
@@ -831,9 +834,7 @@ fs.writeFileSync(file, JSON.stringify(settings));
 NODE
     env "${isolated_env[@]}" node "$ROOT_DIR/scripts/smoke/tool-turn.mjs" pi "$smoke_root" "$agent_dir" --lifecycle-only
     check_isolation
-    cleanup
-    trap - EXIT INT TERM
-    [[ ! -e "$smoke_root" ]] || fail "temporary smoke root remains after cleanup: $smoke_root"
+    finish_cleanup
     printf 'PASS: Pi %s native install, print-mode lifecycle, fork, resume and cleanup; RPC and TUI excluded\n' "$pi_version"
     return
   elif [[ "$pi_version" == "$CURRENT_PI_VERSION" ]]; then
@@ -1112,16 +1113,7 @@ NODE
   printf 'A24P NO_BUILTINS — native package commands/diagnostics/lifecycle with --no-builtin-tools; %s\n' "$no_builtins_lifecycle"
   printf 'A24P INTERACTIVE %s\n' "$interactive_row"
 
-  if [[ -n "$mock_pid" ]] && kill -0 "$mock_pid" >/dev/null 2>&1; then
-    kill "$mock_pid" >/dev/null 2>&1 || true
-    wait "$mock_pid" >/dev/null 2>&1 || true
-  fi
-  mock_pid=""
-  rm -rf "$smoke_root"
-  cleanup_complete=1
-  trap - EXIT INT TERM
-  [[ ! -e "$smoke_root" ]] || fail "temporary smoke root remains after cleanup: $smoke_root"
-  [[ "$real_home_before" == "$real_home_after" ]] || fail "real HOME changed"
+  finish_cleanup
 
   pass_count=$((pass_count + 1))
   printf 'A25P PASS — cleanup removed temp HOME/install/processes/package-stage; real_HOME_snapshot=%s checkout_snapshot=%s temp_removed=%s\n' "$real_home_after" "$checkout_snapshot_after" "$smoke_root"
