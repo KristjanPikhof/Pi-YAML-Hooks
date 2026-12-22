@@ -311,7 +311,7 @@ export interface HostAdapter {
   /** Execute a bash hook request; same contract as the node bash-executor. */
   runBash(request: BashExecutionRequest): Promise<BashHookResult>
   /** A pending send may run a whole turn. The adapter reports its outcome separately. */
-  sendPrompt(sessionId: string, text: string): void | HostDeliveryResult | { readonly status: "pending" } | Promise<void | HostDeliveryResult>
+  sendPrompt(sessionId: string, text: string, event?: HookEvent): void | HostDeliveryResult | { readonly status: "pending" } | Promise<void | HostDeliveryResult>
   /**
    * Show a user-visible notification. Optional: hosts that do not implement
    * a UI surface (e.g. headless tests, non-PI embedders) may omit this; the
@@ -323,7 +323,7 @@ export interface HostAdapter {
    * user approved, `false` = user rejected (treated as a blocking result
    * for pre-tool hooks, same as exit-code-2 from a bash action).
    */
-  confirm?(options: { title?: string; message: string; timeout?: number }): boolean | Promise<boolean>
+  confirm?(options: { title?: string; message: string; timeout?: number; event?: HookEvent; liveTransition?: boolean }): boolean | Promise<boolean>
   /**
    * Set a status-bar entry for the given hookId. Pass an empty string to
    * clear; hosts without a status surface may omit this.

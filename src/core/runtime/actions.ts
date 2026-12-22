@@ -163,20 +163,20 @@ const handleTool: ActionHandler = async ({
     const prompt = prefix + JSON.stringify(args)
     const actionKey = `${event}:${targetSessionID}:tool:${sourceFilePath}:${JSON.stringify(action.tool)}`
     const delivery = await withActionRecursionGuard(actionRecursionGuards, actionKey, async () => {
-      const result = await host.sendPrompt(targetSessionID, prompt)
+      const result = await host.sendPrompt(targetSessionID, prompt, event)
       if (result && result.status === "pending") return result
       return normalizeHostDeliveryResult(result)
     })
     if (!delivery) return { blocked: false }
     const toolFields = { ...fields, toolName: action.tool.name }
     if (delivery.status === "pending") {
-      logger.debug("action_result", "Follow-up prompt delivery is pending.", toolFields)
+      logger.debug("action_result", "Follow-up prompt delivery is pending.", { ...toolFields, details: { args } })
       return { blocked: false }
     }
     const details = {
       targetSessionID,
-      prompt: logger.enabled ? prefix + JSON.stringify(args, redactSensitiveField) : undefined,
-      args,
+      prompt: delivery.status === "accepted" && logger.enabled ? prefix + JSON.stringify(args, redactSensitiveField) : undefined,
+      args: delivery.status === "accepted" ? args : undefined,
       ...(delivery.reason ? { reason: delivery.reason } : {}),
       ...delivery.details,
     }
@@ -295,6 +295,8 @@ const handleConfirm: ActionHandler = async ({
       const approved = remainingBudget === 0
         ? false
         : await host.confirm({
+            event,
+            liveTransition: context.liveTransition,
             ...(action.confirm.title !== undefined ? { title: action.confirm.title } : {}),
             message: action.confirm.message,
             ...(remainingBudget === undefined ? {} : { timeout: remainingBudget }),
@@ -579,7 +581,7 @@ export function getActionDetails(action: HookAction): Record<string, unknown> {
   }
 
   if ("tool" in action) {
-    return { name: action.tool.name, args: action.tool.args ?? {} }
+    return { name: action.tool.name }
   }
 
   if ("bash" in action) {

@@ -36,7 +36,9 @@ hooks:
           message: "Approve this bash tool call."
 ```
 
-Ask the agent to run `pwd`. Reject the first request and approve the next. Without a confirmation UI the call is denied by default. Human `!` commands need a [separate opt-in](./hooks-reference.md#optional-human-bash-interception).
+Ask the agent to run `pwd` twice. Decline the first request and approve the second. Only the second runs. Reading a file with `read` needs no approval from this hook. Without a confirmation UI the call is denied by default. Human `!` commands need a [separate opt-in](./hooks-reference.md#optional-human-bash-interception).
+
+For write approval, put `confirm:` on `tool.before.write`. On `tool.after.write`, declining skips later actions in that hook and leaves the file in place. See [confirmation and RPC limits](./hooks-reference.md#confirm).
 
 ## Block a destructive command
 
@@ -56,7 +58,7 @@ hooks:
           '
 ```
 
-Exit code `2` blocks the call. The pattern checks a literal command at the start of the input. It can miss aliases, compound commands and other shell syntax. Test guards with [sample JSON](../examples/pre-tool-developer-guards/README.md#test-without-running-a-command) so a missed match cannot run a destructive command.
+Exit code `2` blocks that call even if you omit `action: stop`. The agent can still run `pwd` afterward. The pattern checks a literal command at the start of the input. It can miss aliases, compound commands and other shell syntax. Test guards with [sample JSON](../examples/pre-tool-developer-guards/README.md#test-without-running-a-command) so a missed match cannot run a destructive command.
 
 ## Rewrite a read path
 
@@ -159,7 +161,7 @@ hooks:
       - notify: "Child session idle"
 ```
 
-Finish a turn in the original session, then in a linked fork. Expect a status entry in the original and a notification in the fork. For guards that should apply to every session, use `all` or omit `scope`. See [how Pi and OMP identify child sessions](./hooks-reference.md#session-scope).
+Finish a turn in the original session, then in a linked fork. Expect a status entry in the original and a notification in the fork. For guards that should apply to every session, use `all` or omit `scope`. A Bash hook with `runIn: main` still runs in the fork. Use `scope: main` to skip it there. See [how Pi and OMP identify child sessions](./hooks-reference.md#session-scope).
 
 ## Replace a global hook in one project
 
@@ -208,7 +210,7 @@ hooks:
             command: "npm test"
 ```
 
-The current matching session receives a prompt asking it to run `npm test`. The agent decides whether to do it. Replace the command with your project's test command. To execute it directly, use a [Bash action](./hooks-reference.md#bash).
+Changing `package.json` sends a prompt to the current matching Pi or OMP session asking it to run `npm test`. Editing only `README.md` sends nothing. The agent decides whether to do it. Replace the command with your project's test command. To execute it directly, use a [Bash action](./hooks-reference.md#bash).
 
 ## Notify when a turn settles
 

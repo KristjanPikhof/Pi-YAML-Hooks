@@ -9,7 +9,7 @@ const CMD_START = String.raw`(?:^|[\s;&|\x60(])`
 
 const payload = JSON.parse(await readStdin())
 const packageInstallOnly = process.argv.includes("--package-install-only")
-const toolName = String(payload.tool_name ?? "")
+const toolName = String(payload.tool_name ?? (payload.event === "tool.before.edit" ? "edit" : ""))
 const toolArgs = isRecord(payload.tool_args) ? payload.tool_args : {}
 
 if (toolName === "bash") {
@@ -20,10 +20,83 @@ if (toolName === "bash") {
   }
 }
 
+let incomplete = payload._pi_hooks_truncated || toolArgs._pi_hooks_tool_args_truncated
+let targets = 0
+
 if (toolName === "write" || toolName === "edit") {
-  const filePath = String(toolArgs.path ?? toolArgs.filePath ?? toolArgs.file_path ?? toolArgs.file ?? "")
-  if (isProtectedPath(filePath)) {
-    block(`Blocked ${toolName} to protected path: ${filePath}`)
+  checkPaths(toolArgs)
+  if (toolName === "edit") {
+    if (Array.isArray(toolArgs.edits)) {
+      const hasDefault = targets > 0
+      for (const edit of toolArgs.edits) {
+        const before = targets
+        if (isRecord(edit)) checkPaths(edit)
+        if (!isRecord(edit) || (!hasDefault && targets === before)) incomplete = true
+      }
+    }
+    if ("input" in toolArgs) {
+      const before = targets
+      if (typeof toolArgs.input === "string") checkScript(toolArgs.input)
+      if (targets === before) incomplete = true
+    }
+    if (!targets || incomplete) {
+      // Exit 1 surfaces stderr through the nonblocking Bash diagnostic.
+      console.error("Allowed edit without complete inspection. Some target paths are unknown.")
+      process.exit(1)
+    }
+  }
+}
+
+function checkPaths(entry) {
+  for (const key of ["path", "filePath", "file_path", "file", "sourcePath", "fromPath", "move", "rename", "toPath"]) {
+    if (key in entry) checkTarget(entry[key])
+  }
+}
+
+function checkScript(input) {
+  // A sloppy replacement can contain literal patch and hashline headers.
+  const sloppy = input.trimStart().startsWith("@@:open")
+  let inUpdate = false
+  for (const line of input.split(/\r?\n/)) {
+    if (line.startsWith("@@:open ")) checkTarget(openPath(line.slice(8).trim()))
+    if (/^@@:open\s*$/.test(line)) incomplete = true
+    if (sloppy) continue
+    // Indented rows inside an update are context, not file headers.
+    const patch = /^([ \t]*)\*\*\* (Add|Update|Delete|Edit) File:(.*)$/.exec(line)
+    if (patch && !(inUpdate && patch[1])) {
+      inUpdate = patch[2] === "Update"
+      checkTarget(patch[3].trim())
+    }
+    if (line.startsWith("*** Move to:")) checkTarget(line.slice(12).trim())
+    if (inUpdate) continue
+    const move = /^MV(?:\s+(.*))?$/.exec(line.trim())
+    const hashline = /^\[(?:(.+)#[a-fA-F0-9]{4}|([^#]+))\]$/.exec(line.trim())
+    if (move) checkTarget(hashlinePath(move[1] ?? ""))
+    if (hashline) checkTarget(hashlinePath(hashline[1] ?? hashline[2]))
+  }
+}
+
+function hashlinePath(raw) {
+  return raw.trim().replace(/^(["'])(.*)\1$/, "$2")
+}
+
+function checkTarget(target) {
+  if (typeof target !== "string" || !target.trim()) {
+    incomplete = true
+    return
+  }
+  targets++
+  if (isProtectedPath(target)) {
+    block(`Blocked ${toolName} to protected path: ${target}`)
+  }
+}
+
+function openPath(raw) {
+  if (!raw.startsWith('"')) return raw
+  try {
+    return JSON.parse(raw)
+  } catch {
+    return undefined
   }
 }
 

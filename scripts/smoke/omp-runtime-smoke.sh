@@ -218,7 +218,7 @@ bun --eval '
 [[ ! -e "$HOME_DIR/.pi" && ! -e "$PROJECT_DIR/.pi" ]] || fail "legacy .pi state leaked into the isolated smoke"
 
 if [[ "$OMP_EXPECTED_VERSION" == "$CURRENT_OMP_VERSION" || "$OMP_EXPECTED_VERSION" == "19.8.8" ]]; then
-  node "$ROOT_DIR/scripts/smoke/tool-turn.mjs" omp "$SMOKE_ROOT" "$AGENT_DIR"
+  node "$ROOT_DIR/scripts/smoke/tool-turn.mjs" omp "$SMOKE_ROOT" "$AGENT_DIR" "$PLUGIN_DIR"
 fi
 
 # RPC needs a selected model even for local commands on a new profile.

@@ -1,6 +1,13 @@
-import type { ExtensionAPI } from "@earendil-works/pi-coding-agent"
+import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent"
 
 export const PI_YAML_HOOKS_DIAGNOSTICS_MESSAGE_TYPE = "pi-yaml-hooks-diagnostics"
+
+// OMP forwards console.info to stdout, which carries protocol frames in these modes.
+export function logHookMessage(ctx: ExtensionContext | undefined, message: string): void {
+  const mode = (ctx as { mode?: unknown } | undefined)?.mode
+  if (mode === "json" || mode === "rpc") console.error(message)
+  else console.info(message)
+}
 
 export interface HookDiagnosticsMessageDetails {
   readonly title: string

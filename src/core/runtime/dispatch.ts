@@ -309,6 +309,8 @@ async function executeHook(
       actionRecursionGuards,
     )
     additionalContext.push(...(result.additionalContext ?? []))
+    // A refusal after the event can still protect later actions in this hook.
+    if (result.blocked && !options.canBlock && "confirm" in action) break
     if (result.blocked && options.canBlock) {
       logger.warn("hook_block", "Hook action blocked event execution.", {
         cwd: projectDir,

@@ -539,7 +539,7 @@ function logBashOutcome(result: BashHookResult, request: BashExecutionRequest): 
     `exitCode=${result.exitCode}`,
     `signal=${result.signal ?? "none"}`,
     `durationMs=${result.durationMs}`,
-    `command=${JSON.stringify(sanitizeLogValue(result.command))}`,
+    ...(isBlockingToolBeforeEvent(request.context.event) ? [] : [`command=${JSON.stringify(sanitizeLogValue(result.command))}`]),
   ]
 
   if (result.stderr.trim()) {

@@ -42,15 +42,39 @@ PATH="$PWD/node_modules/.bin:$PATH" bash scripts/smoke/pi-runtime-smoke.sh --aut
 PATH="$PWD/node_modules/.bin:$PATH" bash scripts/smoke/omp-runtime-smoke.sh
 ```
 
+To run the previous OMP version separately, put its CLI first on `PATH` for both commands. The version check prevents a different install from passing as 19.8.8.
+
+```bash
+test "$(omp --version)" = "omp/19.8.8" &&
+  OMP_EXPECTED_VERSION=19.8.8 bash scripts/smoke/omp-runtime-smoke.sh
+```
+
 Both scripts install the packed extension through the host's package manager. At the default versions they exercise config and trust paths, commands, diagnostics, RPC and headless behavior, terminal completion, opt-in human Bash interception, logs and cleanup.
 
-`scripts/smoke/tool-turn.mjs` serves scripted model responses on localhost. The real CLI uses its own tools in a temporary project. No provider key is needed. The default runs check:
+`scripts/smoke/tool-turn.mjs` serves scripted model responses on localhost. The real CLI uses its own tools in a temporary project. No provider key is needed. Look for these results in the smoke output.
 
 - Context in the actual model request, a guard on a rewritten destination, blocked and allowed commands, headless confirmation denial, follow-ups and async actions.
 - Files on disk against `file.changed` and `session.idle`, including path filters and a failed edit. OMP also previews a two-file AST edit and applies it through Bash.
-- [Session scope](./hooks-reference.md#session-scope) and metadata in a parent, fork and resumed fork. OMP also runs a `task` with `--no-session`.
+- The [guard pack](../examples/pre-tool-developer-guards/README.md) blocks protected targets, allows a safe edit and warns once for an unknown target. In a partially rejected OMP edit, only the applied file matches path filters.
+- Print and JSON send the user's request first. Check model requests for the active-turn marker, the Pi idle marker and no shutdown marker. Both hosts skip startup follow-ups in these modes. OMP skips idle follow-ups too.
+- RPC answers `get_state`, returns valid protocol frames and exits on EOF, including during confirmation. Check files after approval and refusal. On cancellation, the tool process must exit before its timeout. The next idle has no stale paths and the control follow-up reaches the model once.
+- [Session scope](./hooks-reference.md#session-scope) and metadata in a parent, fork and resumed fork. OMP also checks cancelled and successful in-process transitions, cleanup on each departure and a `task` with `--no-session`.
 
 Pi 1.11 also checks `--agent-dir` precedence, `--no-builtin-tools` and a cancelled session switch followed by a successful one. The OMP matrix sets `OMP_EXPECTED_VERSION` for each installed CLI and checks terminal completion without linking a Pi TUI package. Both OMP 19.8.8 and 19.8.9 run the scripted tool turns.
+
+### Interactive regression checks
+
+Use a fresh home, profile, session directory and scratch project for each CLI. Restrict the CLI and its child processes to loopback before launching the TUI with `--offline`. OMP can still check for updates and fetch version metadata with that flag. Verify that a non-loopback connection is denied and the local model server responds. Keep the network restriction in place until the CLI exits.
+
+For the scripted localhost provider, follow the model configuration and streaming response format in [`tool-turn.mjs`](../scripts/smoke/tool-turn.mjs). Return one tool call per request and finish with a text reply. Keep a log of requests, session IDs, events and [changed paths](./hooks-reference.md#bash-input). Repeat the OMP checks on both 19.8.8 and 19.8.9.
+
+1. On `session.created`, set a status, show a notification and request a `tool:` follow-up with a unique marker. Expect both UI messages and one marked model request. Type `/hooks-st`, press Tab and run `/hooks-status`.
+2. Add `confirm:` before and after writes. Request two writes to different files. Decline the first, approve the second and decline its after-write confirmation. The approved file and a marker from a separate hook should exist. A Bash marker after the declined confirmation should be absent.
+3. Filter an idle follow-up to the approved file. Expect one marked request and an empty path list at the next idle. Write a different file, start `sleep 30` and press Escape. Check for one idle containing just that file. Send a prompt without edits and expect an empty list.
+4. Use a guard that blocks `touch probe` and try both `!touch probe` and `!!touch probe`. With [human Bash interception](./hooks-reference.md#optional-human-bash-interception) off, each creates the file. Remove it between attempts. With interception on, neither does.
+5. Fork and send a prompt. Check for one parent cleanup and no new-session hook. Add an idle marker, run `/hooks-reload` and verify the marker on the next turn. Pi may clean up the child on reload. Quit and verify child cleanup, a normal exit and no surviving test processes.
+
+Compare with the automated RPC, print and JSON runs. Keep sanitized request markers and event order with the [test evidence](#evidence-to-keep).
 
 ### Older Pi releases
 
@@ -84,7 +108,7 @@ npm run build:publish
 npm pack --dry-run
 ```
 
-Check both host entries, exported JavaScript and declarations, source files, docs, the log helper and the two [shipped example packs](../examples/README.md). Exclude tests, TypeScript build info, stale files and the repository-only snapshot worker. If the inventory changes, update `package.json#files` and the verifier in `scripts/check-host-matrix.sh` together.
+Check both host entries, exported JavaScript and declarations, source files, docs, the log helper and the two [shipped example packs](../examples/README.md). Exclude tests, TypeScript build info, stale files and the repository-only snapshot worker. If the inventory changes, update `package.json#files` and the verifier in `scripts/check-host-matrix.sh` together. When adding tests, compare the runner's file count and total passes with `EXPECTED_TEST_FILES` and `EXPECTED_TEST_PASS`. One file can contain several Node tests.
 
 ## Timed-hook flake policy
 

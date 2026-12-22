@@ -8,6 +8,7 @@
  * re-exported through `./adapter.ts` so existing import sites continue to work.
  */
 
+import type { Readable } from "node:stream";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 
 import { executeBashHook } from "../core/bash-executor.js";
@@ -33,6 +34,7 @@ export type ReadonlySessionManager = ExtensionContext["sessionManager"];
 
 export interface HostAdapterOptions {
   readonly capabilities?: HostCapabilities;
+  readonly rpcInput?: Readable;
   readonly scheduleDeadline?: (callback: () => void, delayMs: number) => () => void;
 }
 
@@ -64,6 +66,7 @@ export function createHostAdapter(
   // host's UI surface is absent (ctx.hasUI is false) or ctx has not yet been
   // captured before the first event. RPC mode can expose UI in Pi >=0.79, so
   // UI actions are capability-gated by ctx.hasUI/ctx.ui methods, not mode.
+  const warnedPromptSkips = new Set<string>();
   let warnedNoNotify = false;
   let warnedNoConfirm = false;
   let warnedNoSetStatus = false;
@@ -87,7 +90,7 @@ export function createHostAdapter(
     getRootSessionId: (sessionId: string): string => getRootSessionId(sessionId, getSessionManager(), hostKind),
     runBash: (request: BashExecutionRequest): Promise<BashHookResult> =>
       executeBashHook({ ...request, projectDir: request.projectDir || projectDir }),
-    sendPrompt: (sessionId, text) => {
+    sendPrompt: (sessionId, text, event) => {
       // sendUserMessage always targets the live session. Check before sending.
       const currentSessionId = safeGetSessionId(getSessionManager());
       if (!currentSessionId || currentSessionId !== sessionId) {
@@ -97,6 +100,19 @@ export function createHostAdapter(
         };
         logger.debug("host_send_prompt", "The current session changed before delivery.", { cwd: projectDir, sessionId, details });
         return { status: "degraded", reason: "current_session_only", details };
+      }
+
+      const mode = (getContext() as { mode?: unknown } | undefined)?.mode;
+      if ((mode === "print" || mode === "json") &&
+          (event === "session.created" || (isOmp && event === "session.idle"))) {
+        if (!warnedPromptSkips.has(event)) {
+          const advice = event === "session.created"
+            ? "Use user.prompt.submit for initial context."
+            : "Use tool.after.* for in-turn prompts or bash: for direct work.";
+          console.warn(`[pi-yaml-hooks] Skipped tool: on ${event} in ${mode} mode. ${advice}`);
+          warnedPromptSkips.add(event);
+        }
+        return { status: "degraded", reason: "one_shot_mode" };
       }
 
       const deliverAs = resolvePromptDelivery(hostKind, capabilities);
@@ -175,26 +191,28 @@ export function createHostAdapter(
         throw new Error(`ui.notify failed: ${message}`);
       }
     },
-    confirm: async (request: { title?: string; message: string; timeout?: number }): Promise<boolean> => {
+    confirm: async (request): Promise<boolean> => {
       const ctx = getContext();
+      const rpc = (ctx as { mode?: unknown } | undefined)?.mode === "rpc";
+      // Pi binds before attaching RPC input. Neither host can answer after EOF.
+      if (rpc && !request.liveTransition &&
+          (request.event === "session.deleted" || (!isOmp && request.event === "session.created"))) {
+        console.warn(`[pi-yaml-hooks] Cannot confirm ${request.event} at this RPC boundary. Skipping the rest of this hook.`);
+        return false;
+      }
       if (!ctx?.hasUI || typeof ctx.ui?.confirm !== "function") {
+        const autoApprove = !rpc && !ctx?.hasUI && process.env.PI_YAML_HOOKS_CONFIRM_AUTO_APPROVE === "1" &&
+          (!request.event || request.event.startsWith("tool.before."));
         if (!warnedNoConfirm) {
-          // eslint-disable-next-line no-console
-          console.warn(
-            "[pi-yaml-hooks] confirm action denied: PI UI surface unavailable for this context. " +
-              "confirm: hooks fail closed in headless mode so destructive operations are not silently auto-approved. " +
-              "Set PI_YAML_HOOKS_CONFIRM_AUTO_APPROVE=1 to override.",
-          );
-          logger.warn("host_confirm", "confirm action denied because PI UI surface is unavailable.", {
+          const outcome = autoApprove ? "auto-approved by headless opt-in" : "denied";
+          console.warn(`[pi-yaml-hooks] Confirmation ${outcome}. No usable confirmation UI.`);
+          logger.warn("host_confirm", "No usable confirmation UI.", {
             cwd: projectDir,
-            details: { autoApprove: process.env.PI_YAML_HOOKS_CONFIRM_AUTO_APPROVE === "1" },
+            details: { autoApprove },
           });
           warnedNoConfirm = true;
         }
-        // P1 #5 fix: fail closed in headless mode. Returning false routes
-        // through the runtime's block path for pre-tool hooks. Operators who
-        // explicitly want to keep the old behavior can opt back in.
-        return process.env.PI_YAML_HOOKS_CONFIRM_AUTO_APPROVE === "1";
+        return autoApprove;
       }
       try {
         const title = request.title ?? "Confirm";
@@ -208,7 +226,8 @@ export function createHostAdapter(
         );
         let approved: boolean;
         if (!isOmp) {
-          approved = await ctx.ui.confirm(title, request.message);
+          const ask = () => ctx.ui.confirm(title, request.message);
+          approved = rpc ? await confirmWhileConnected(options.rpcInput ?? process.stdin, ask) : await ask();
         } else if (ompTimeout <= 0) {
           approved = false;
         } else {
@@ -283,6 +302,22 @@ export function createHostAdapter(
       }
     },
   };
+}
+
+// Pi waits for pending handlers before session_shutdown. Its two-argument
+// dialog may still be waiting for input after the RPC client goes away.
+async function confirmWhileConnected(input: Readable, ask: () => Promise<boolean>): Promise<boolean> {
+  if (input.readableEnded || input.destroyed) return false;
+  let disconnected!: () => void;
+  const closed = new Promise<boolean>(resolve => { disconnected = () => resolve(false); });
+  input.once("end", disconnected);
+  input.once("close", disconnected);
+  try {
+    return await Promise.race([ask(), closed]);
+  } finally {
+    input.off("end", disconnected);
+    input.off("close", disconnected);
+  }
 }
 
 async function confirmOmpWithDeadline(

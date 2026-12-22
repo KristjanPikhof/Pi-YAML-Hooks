@@ -13,6 +13,7 @@
  *   npx --yes tsx src/pi/ux-actions.test.ts
  */
 
+import { PassThrough } from "node:stream"
 import {
   __resetHookHostProfileForTests,
   configureHookHostProfile,
@@ -191,6 +192,134 @@ function createFakeHost(opts: { confirmReturn?: boolean; omitMethods?: boolean }
 }
 
 const runtimeCases: RuntimeCase[] = [
+  {
+    name: "one-shot prompt skips depend on host and event, warn once and keep later actions",
+    run: async () => {
+      const original = console.warn
+      try {
+        for (const kind of ["pi", "omp"] as const) {
+          __resetHookHostProfileForTests()
+          configureHookHostProfile({ kind, agentDir: "/tmp/agent" })
+          for (const mode of ["print", "json", "tui", "rpc", undefined]) {
+            const warnings: string[] = []
+            console.warn = text => warnings.push(text)
+            let sends = 0, later = 0
+            const deliveries: string[] = []
+            const sendUserMessage = (_text: string, options: { deliverAs: string }) => {
+              sends++
+              deliveries.push(options.deliverAs)
+            }
+            const host = createHostAdapter({ sendUserMessage } as never, "/tmp",
+              () => ({ getSessionId: () => "s1" }) as never,
+              () => ({ mode, hasUI: true, ui: { notify: () => { later++ } } }) as never,
+              { capabilities: { toolArgsRewrite: true, asideDelivery: kind === "omp" } })
+            const tool = { tool: { name: "read", args: { path: "private" } } }
+            const hooks = buildHookMap([tool, { notify: "next" }], "session.created")
+            const runtime = createHooksRuntime(host, { directory: "/tmp", hooks })
+            await runtime.event({ event: { type: "session.created", properties: { info: { id: "s1" } } } })
+            const skip = mode === "print" || mode === "json"
+            if (skip) await host.sendPrompt("s1", "private", "session.created")
+            if (later !== 1 || sends !== Number(!skip) || warnings.length !== Number(skip) ||
+                (skip && (!warnings[0].includes("user.prompt.submit") || warnings[0].includes("private")))) {
+              return { ok: false, detail: JSON.stringify({ kind, mode, sends, warnings, later }) }
+            }
+            deliveries.length = warnings.length = 0
+            const skipIdle = kind === "omp" && skip
+            const idle = await host.sendPrompt("s1", "private", "session.idle")
+            if (skipIdle) await host.sendPrompt("s1", "private", "session.idle")
+            await host.sendPrompt("s1", "private", "tool.after.write")
+            const expected = kind === "omp" ? "aside" : "followUp"
+            if (idle?.status !== (skipIdle ? "degraded" : "accepted") ||
+                deliveries.join() !== Array(skipIdle ? 1 : 2).fill(expected).join() ||
+                warnings.length !== Number(skipIdle) ||
+                (skipIdle && (!warnings[0].includes("tool.after.*") || warnings[0].includes("private")))) {
+              return { ok: false, detail: JSON.stringify({ kind, mode, idle, deliveries, warnings }) }
+            }
+          }
+        }
+        return { ok: true }
+      } finally {
+        console.warn = original
+        __resetHookHostProfileForTests()
+      }
+    },
+  },
+  {
+    name: "only an approved confirmation runs the rest of its hook after a write or at idle",
+    run: async () => {
+      for (const event of ["tool.after.write", "session.idle"]) {
+        for (const answer of ["yes", "no", "error", "missing"]) {
+          const { host } = createFakeHost()
+          const order: string[] = []
+          const { hooks, errors } = parseHooksFile("hooks.yaml", JSON.stringify({ hooks: [
+            { event, actions: [{ confirm: { message: "Proceed?" } }, { bash: "protected" }] },
+            { event, actions: [{ bash: "independent" }] },
+          ] }))
+          if (errors.length) return { ok: false, detail: errors[0].message }
+          const runtime = createHooksRuntime({
+            ...host,
+            confirm: answer === "missing" ? undefined : () => {
+              if (answer === "error") throw new Error("unavailable")
+              return answer === "yes"
+            },
+            runBash: request => { order.push(request.command); return host.runBash(request) },
+          }, { directory: "/tmp", hooks })
+          await runtime["tool.execute.after"]({ tool: "write", sessionID: "s1", callID: "c", args: { path: "a" } })
+          await runtime.event({ event: { type: "session.idle", properties: { sessionID: "s1" } } })
+          if (order.join() !== (answer === "yes" ? "protected,independent" : "independent")) {
+            return { ok: false, detail: JSON.stringify({ event, answer, order }) }
+          }
+        }
+      }
+      return { ok: true }
+    },
+  },
+  {
+    name: "Pi RPC disconnect denies an existing dialog and prevents a fresh idle dialog",
+    run: async () => {
+      const input = new PassThrough()
+      let dialogs = 0
+      const confirm = () => { dialogs++; return new Promise<boolean>(() => {}) }
+      const host = createHostAdapter({} as never, "/tmp", () => undefined,
+        () => ({ mode: "rpc", hasUI: true, ui: { confirm } }) as never, { rpcInput: input })
+      const before = host.confirm!({ message: "Proceed?", event: "tool.before.write" })
+      input.destroy()
+      const denied = await Promise.race([before, new Promise(resolve => setImmediate(resolve))])
+      const idle = await host.confirm!({ message: "Continue?", event: "session.idle" })
+      return { ok: denied === false && !idle && dialogs === 1 && !input.listenerCount("end") && !input.listenerCount("close") }
+    },
+  },
+  {
+    name: "RPC skips unreachable dialogs but keeps OMP startup and live transitions",
+    run: async () => {
+      const previous = process.env.PI_YAML_HOOKS_CONFIRM_AUTO_APPROVE
+      try {
+        process.env.PI_YAML_HOOKS_CONFIRM_AUTO_APPROVE = "1"
+        for (const kind of ["pi", "omp"] as const) {
+          __resetHookHostProfileForTests()
+          configureHookHostProfile({ kind, agentDir: "/tmp/agent" })
+          let calls = 0
+          const ctx = { mode: "rpc", hasUI: true, ui: { confirm: () => { calls++; return true } } }
+          const host = createHostAdapter({} as never, "/tmp", () => undefined, () => ctx as never)
+          const ask = (event: "session.created" | "session.deleted" | "tool.before.write", liveTransition = false) =>
+            host.confirm!({ message: "Proceed?", event, liveTransition })
+          if (await ask("session.created") !== (kind === "omp") || await ask("session.deleted") ||
+              calls !== Number(kind === "omp")) return { ok: false, detail: kind + " boundary" }
+          if (!await ask("session.created", true) || !await ask("session.deleted", true) ||
+              !await ask("tool.before.write")) return { ok: false, detail: kind + " live" }
+          ctx.hasUI = false
+          if (await ask("tool.before.write")) return { ok: false, detail: kind + " broken RPC" }
+          ctx.mode = "print"
+          if (!await ask("tool.before.write")) return { ok: false, detail: kind + " headless opt-in" }
+        }
+        return { ok: true }
+      } finally {
+        if (previous === undefined) delete process.env.PI_YAML_HOOKS_CONFIRM_AUTO_APPROVE
+        else process.env.PI_YAML_HOOKS_CONFIRM_AUTO_APPROVE = previous
+        __resetHookHostProfileForTests()
+      }
+    },
+  },
   {
     name: "runtime dispatches notify with text + level",
     run: async () => {

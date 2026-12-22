@@ -3,7 +3,6 @@
 import type {
   ExtensionAPI,
   ExtensionContext,
-  SessionBeforeSwitchEvent,
   SessionShutdownEvent,
   SessionStartEvent,
 } from "@earendil-works/pi-coding-agent";
@@ -95,11 +94,13 @@ function installIdleHandlers(pi: ExtensionAPI, deps: SessionLifecycleDeps, hostK
   pi.on("agent_end", async (event, ctx) => {
     // Keep the stop signal across pauses. Subagents skip session_stop.
     if ("willContinue" in event && event.willContinue === true) return;
+    if (hostKind === "omp" && "awaitingAsyncWork" in event && event.awaitingAsyncWork === true) return;
     const candidate = stoppedSessionId;
     stoppedSessionId = undefined;
-    if (hostKind === "omp" && !candidate && !isOmpSubagent(ctx)) return;
-
     const last = event.messages?.at(-1);
+    // OMP omits session_stop when an interrupted tool ends the turn.
+    const aborted = last?.role === "assistant" && last.stopReason === "aborted";
+    if (hostKind === "omp" && !candidate && !aborted && !isOmpSubagent(ctx)) return;
     await dispatchIdle(ctx, candidate, last?.role === "assistant" && last.stopReason === "stop");
   });
   return pendingIdle;
@@ -134,7 +135,10 @@ export function installSessionLifecycleHandlers(
       const idle = pendingIdle.get(sessionId);
       if (idle) await waitForIdle(idle);
       const runtime = getRuntimeFor(cwd);
-      await runtime.event(buildSessionDeletedEvent(sessionId, reason, sessionMetadata));
+      await runtime.event({
+        ...buildSessionDeletedEvent(sessionId, reason, sessionMetadata),
+        liveTransition: ["new", "resume", "fork", "branch", "reload"].includes(reason ?? ""),
+      });
     } catch (error) {
       reportDispatchFailure(
         logger,
@@ -149,7 +153,7 @@ export function installSessionLifecycleHandlers(
     }
   };
 
-  const dispatchSessionCreated = async (ctx: ExtensionContext): Promise<void> => {
+  const dispatchSessionCreated = async (ctx: ExtensionContext, liveTransition: boolean): Promise<void> => {
     rememberContext(ctx.cwd, ctx);
     const sessionId = safeGetSessionId(ctx.sessionManager);
     if (!sessionId) return;
@@ -161,7 +165,7 @@ export function installSessionLifecycleHandlers(
 
     try {
       const runtime = getRuntimeFor(ctx.cwd);
-      await runtime.event(buildSessionCreatedEvent(sessionId, sessionMetadata));
+      await runtime.event({ ...buildSessionCreatedEvent(sessionId, sessionMetadata), liveTransition });
     } catch (error) {
       reportDispatchFailure(logger, { cwd: ctx.cwd, event: "session.created", sessionId }, error);
     }
@@ -189,13 +193,18 @@ export function installSessionLifecycleHandlers(
       if (sessionId) lastLifecycleHandledOmpSessionId = sessionId;
       return;
     }
-    await dispatchSessionCreated(ctx);
+    await dispatchSessionCreated(ctx, reason === "new");
   });
 
   if (hostKind === "omp") {
     // OMP replaces its manager before session_switch. Capture the old
     // metadata and ancestry now, but another extension can still cancel.
-    pi.on("session_before_switch", (event: SessionBeforeSwitchEvent, ctx: ExtensionContext) => {
+    // A new turn in the source session means a proposed departure was cancelled.
+    pi.on("agent_start", (_event, ctx) => {
+      if (pendingOmpSwitch?.sessionId === safeGetSessionId(ctx.sessionManager)) pendingOmpSwitch = undefined;
+    });
+    type Transition = { reason?: unknown };
+    const captureSource = (event: Transition, ctx: ExtensionContext) => {
       rememberContext(ctx.cwd, ctx);
       const sessionId = safeGetSessionId(ctx.sessionManager);
       pendingOmpSwitch = undefined;
@@ -204,41 +213,43 @@ export function installSessionLifecycleHandlers(
       const sessionMetadata = captureSessionMetadata(ctx, hostKind, pi);
       const reason = extractReason(event);
       pendingOmpSwitch = { cwd: ctx.cwd, sessionId, sessionMetadata, ...(reason ? { reason } : {}) };
-    });
-
-    // OMP-only compatibility event; importing OMP runtime types here would
-    // break the Pi 0.74/0.79 SDK matrix this shared adapter must preserve.
-    const ompSessionEventApi = pi as unknown as {
-      on(
-        event: "session_switch",
-        handler: (event: { reason?: unknown }, ctx: ExtensionContext) => Promise<void>,
-      ): void;
     };
-    ompSessionEventApi.on("session_switch", async (event, ctx): Promise<void> => {
+
+    const completeTransition = async (event: Transition, ctx: ExtensionContext): Promise<void> => {
       rememberContext(ctx.cwd, ctx);
       const completedSwitch = pendingOmpSwitch;
       pendingOmpSwitch = undefined;
+      const sessionId = safeGetSessionId(ctx.sessionManager);
+      if (!sessionId || completedSwitch?.sessionId === sessionId) return;
       if (completedSwitch) {
         await dispatchSessionDeleted(
           completedSwitch.cwd,
           completedSwitch.sessionId,
-          completedSwitch.reason,
+          completedSwitch.reason ?? extractReason(event),
           completedSwitch.sessionMetadata,
         );
       }
       lastDeletedSessionId = undefined;
       const reason = extractReason(event);
       if (reason === "new") {
-        await dispatchSessionCreated(ctx);
+        await dispatchSessionCreated(ctx, true);
         return;
       }
 
       // OMP emits session_switch after replacing its authoritative manager.
       // Mark the replacement session handled for non-new transitions so the
       // reasonless session_start that follows cannot create it accidentally.
-      const sessionId = safeGetSessionId(ctx.sessionManager);
-      if (sessionId) lastLifecycleHandledOmpSessionId = sessionId;
-    });
+      lastLifecycleHandledOmpSessionId = sessionId;
+    };
+
+    // OMP forks can bypass the switch pair. Neither pair is portable to Pi.
+    const omp = pi as unknown as {
+      on(event: string, handler: (event: Transition, ctx: ExtensionContext) => void | Promise<void>): void;
+    };
+    omp.on("session_before_switch", captureSource);
+    omp.on("session_before_branch", captureSource);
+    omp.on("session_switch", completeTransition);
+    omp.on("session_branch", completeTransition);
   }
 
   // Pi keeps the old manager alive through shutdown and only emits it
@@ -248,7 +259,7 @@ export function installSessionLifecycleHandlers(
     const sessionId = safeGetSessionId(ctx.sessionManager);
     if (!sessionId) return;
     const sessionMetadata = captureSessionMetadata(ctx, hostKind, pi);
-    if (pendingOmpSwitch?.sessionId === sessionId) pendingOmpSwitch = undefined;
+    pendingOmpSwitch = undefined;
     await dispatchSessionDeleted(ctx.cwd, sessionId, extractReason(event), sessionMetadata);
   });
 }

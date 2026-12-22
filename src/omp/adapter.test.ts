@@ -381,6 +381,34 @@ const cases: Case[] = [
       return { ok: true }
     },
   },
+  ...["branch", "fork"].map(reason => ({
+    name: `OMP ${reason} cleans up the original session before child shutdown`,
+    run: () => withSandbox(async ({ projectDir, defaultAgentDir }) => {
+      writeOmpProjectHooks(projectDir, `hooks:
+  - event: session.deleted
+    actions:
+      - bash: echo "$PI_SESSION_ID|$PI_MODEL|$PI_SESSION_FILE" >> cleanup
+`)
+      writeTrust(defaultAgentDir, projectDir)
+      const harness = new FakeOmpHarness(projectDir, defaultAgentDir)
+      harness.modelId = "first"
+      harness.provider = "provider"
+      harness.sessionFile = "/sessions/parent.jsonl"
+      harness.register()
+      await harness.sessionStart()
+      await harness.emit("session_before_branch", { reason, entryId: "entry" })
+      harness.replaceSession("child")
+      harness.modelId = "second"
+      harness.sessionFile = "/sessions/child.jsonl"
+      await harness.emit("session_branch", { reason, previousSessionFile: "/sessions/parent.jsonl" })
+      const cleanup = () => readFileSync(path.join(projectDir, "cleanup"), "utf8").trim()
+      const parent = "session-1|first|/sessions/parent.jsonl"
+      if (cleanup() !== parent) return { ok: false, detail: cleanup() }
+      await harness.sessionShutdown("quit")
+      return cleanup() === parent + "\nchild|second|/sessions/child.jsonl"
+        ? { ok: true } : { ok: false, detail: cleanup() }
+    }),
+  })),
   {
     name: "OMP bash hooks keep old metadata through a session switch",
     run: async () =>
@@ -816,6 +844,42 @@ const cases: Case[] = [
     }),
   },
   {
+    name: "cancelled, paired and repeated OMP transitions clean up once per visit after idle",
+    run: () => withSandbox(async ({ projectDir, defaultAgentDir }) => {
+      writeOmpProjectHooks(projectDir, `hooks:
+  - { event: session.created, actions: [{ notify: created }] }
+  - { event: session.idle, actions: [{ bash: "sleep 0.1" }, { notify: idle }] }
+  - { event: session.deleted, actions: [{ bash: 'echo "$PI_SESSION_ID" >> visits' }, { notify: deleted }] }
+`)
+      writeTrust(defaultAgentDir, projectDir)
+      const harness = new FakeOmpHarness(projectDir, defaultAgentDir)
+      harness.register()
+      await harness.sessionStart()
+      await harness.emit("session_before_branch", { reason: "fork" })
+      await harness.agentStart() // cancelled
+      await harness.sessionStop()
+      const ending = harness.agentEnd()
+      await harness.sessionBeforeSwitch("resume")
+      await harness.emit("session_before_branch", { reason: "branch" })
+      harness.replaceSession("child")
+      await harness.emit("session_branch", { reason: "branch" })
+      await harness.sessionSwitch("fork")
+      await harness.sessionStart()
+      await ending
+      await harness.sessionBeforeSwitch("resume")
+      harness.replaceSession("session-1")
+      await harness.sessionSwitch("resume")
+      await harness.sessionStart()
+      await harness.emit("session_before_branch", { reason: "fork" })
+      await harness.sessionShutdown("quit")
+      await harness.sessionShutdown("quit")
+      const visits = readFileSync(path.join(projectDir, "visits"), "utf8").trim()
+      const order = harness.notifications.join()
+      return visits === "session-1\nchild\nsession-1" && order === "created,idle,deleted,deleted,deleted"
+        ? { ok: true } : { ok: false, detail: JSON.stringify({ visits, order }) }
+    }),
+  },
+  {
     name: "OMP shutdown waits for an in-flight idle hook before session.deleted",
     run: () => withSandbox(async ({ projectDir, defaultAgentDir }) => {
       writeOmpProjectHooks(projectDir, `hooks:
@@ -834,6 +898,63 @@ const cases: Case[] = [
       const atShutdown = harness.notifications.join(",")
       await ending
       return atShutdown === "idle,deleted" ? { ok: true } : { ok: false, detail: atShutdown }
+    }),
+  },
+  ...[false, true].map(writeAgain => ({
+    name: `OMP child abort consumes only its own snapshot before ${writeAgain ? "another write" : "a no-op"}`,
+    run: () => withSandbox(async ({ projectDir, defaultAgentDir }) => {
+      writeOmpProjectHooks(projectDir, `hooks:
+  - event: session.idle
+    scope: child
+    actions:
+      - bash: sleep 0.1 && echo "$(cat)" >> snapshots
+  - { event: session.idle, conditions: [{ matchesAnyPath: a.ts }], actions: [{ notify: once }] }
+  - { event: session.deleted, actions: [{ notify: closed }] }
+`)
+      writeTrust(defaultAgentDir, projectDir)
+      const harness = new FakeOmpHarness(projectDir, defaultAgentDir)
+      harness.agent = { kind: "sub", depth: 1 }
+      harness.register()
+      await harness.agentStart()
+      await harness.toolResult("write", "first", { path: "a.ts" })
+      const abort = harness.emit("agent_end", { messages: [{ role: "assistant", stopReason: "aborted" }] })
+      await harness.agentStart()
+      if (writeAgain) await harness.toolResult("write", "second", { path: "b.ts" })
+      const done = harness.agentEnd()
+      await harness.sessionShutdown("quit")
+      const rows = readFileSync(path.join(projectDir, "snapshots"), "utf8").trim().split("\n")
+      const files = rows.map(line => JSON.parse(line).files ?? [])
+      await Promise.all([abort, done])
+      return JSON.stringify(files) === JSON.stringify([["a.ts"], writeAgain ? ["b.ts"] : []]) &&
+        harness.notifications.join() === "once,closed" ? { ok: true } : { ok: false, detail: JSON.stringify(files) }
+    }),
+  })),
+  {
+    name: "only a terminal OMP abort can substitute for session_stop on the main agent",
+    run: () => withSandbox(async ({ projectDir, defaultAgentDir }) => {
+      writeOmpProjectHooks(projectDir, `hooks:
+  - { event: session.idle, scope: main, actions: [{ notify: idle }] }
+  - { event: session.idle, conditions: [{ matchesAnyPath: a.ts }], actions: [{ notify: changed }] }
+`)
+      writeTrust(defaultAgentDir, projectDir)
+      const harness = new FakeOmpHarness(projectDir, defaultAgentDir)
+      harness.register()
+      await harness.agentStart()
+      await harness.toolResult("write", "a", { path: "a.ts" })
+      const aborted = { messages: [{ role: "assistant", stopReason: "aborted" }] }
+      await harness.emit("agent_end", { ...aborted, willContinue: true })
+      await harness.emit("agent_end", { ...aborted, awaitingAsyncWork: true })
+      await harness.emit("agent_end", { messages: [{ role: "assistant", stopReason: "error" }] })
+      if (harness.notifications.length) return { ok: false, detail: "premature idle" }
+      await harness.emit("agent_end", aborted)
+      if (harness.notifications.join() !== "idle,changed") return { ok: false, detail: "missed abort" }
+      await harness.emit("agent_end", aborted)
+      await harness.sessionStop()
+      await harness.agentEnd()
+      await harness.agentStart()
+      await harness.emit("agent_end", aborted)
+      const order = harness.notifications.join()
+      return order === "idle,changed,idle" ? { ok: true } : { ok: false, detail: order }
     }),
   },
   {

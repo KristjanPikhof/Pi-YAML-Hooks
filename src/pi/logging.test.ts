@@ -90,15 +90,35 @@ function readLogLines(logFile: string): string[] {
   return readFileSync(logFile, "utf8").trim().split("\n").filter(Boolean)
 }
 
-function promptHost(sendUserMessage: (text: string, options: { deliverAs: string }) => void | Promise<void>) {
+function promptHost(sendUserMessage: (text: string, options: { deliverAs: string }) => void | Promise<void>, mode?: string) {
   return createHostAdapter(
     { sendUserMessage } as unknown as Parameters<typeof createHostAdapter>[0],
-    "/repo", () => ({ getSessionId: () => "s1" } as never), () => undefined,
+    "/repo", () => ({ getSessionId: () => "s1" } as never), () => ({ mode }) as never,
     { capabilities: { toolArgsRewrite: true, asideDelivery: true } },
   )
 }
 
 const cases: Case[] = [
+  {
+    name: "skipped one-shot prompts never log arguments or a queued result",
+    run: async () => withDebugLog(async logFile => {
+      configureHookHostProfile({ kind: "omp", agentDir: path.dirname(logFile) })
+      try {
+        let sends = 0
+        const host = promptHost(() => { sends++ }, "print")
+        const action = { tool: { name: "read", args: { path: "private-marker" } } }
+        const hooks = new Map([...buildHookMap([action], "session.created"), ...buildHookMap([action], "session.idle")])
+        const runtime = createHooksRuntime(host, { directory: "/repo", hooks })
+        await runtime.event({ event: { type: "session.created", properties: { info: { id: "s1" } } } })
+        await runtime.event({ event: { type: "session.idle", properties: { sessionID: "s1" } } })
+        const log = readLogLines(logFile).join("\n")
+        return { ok: !sends && (log.match(/one_shot_mode/g) ?? []).length === 2 &&
+          !/private-marker|queued a follow-up/.test(log) }
+      } finally {
+        __resetHookHostProfileForTests()
+      }
+    }),
+  },
   {
     name: "debug logs redact tool input, follow-up arguments and rewrite output without changing delivery",
     run: async () => withDebugLog(async (logFile) => {

@@ -64,6 +64,7 @@ export interface ToolExecuteAfterInput {
 }
 
 export interface RuntimeEventEnvelope {
+  readonly liveTransition?: boolean
   readonly sessionMetadata?: BashSessionMetadata
   readonly event: {
     readonly type: string
@@ -77,6 +78,7 @@ interface SynchronousBashBudget {
 }
 
 export interface RuntimeActionContext {
+  readonly liveTransition?: boolean
   readonly sessionMetadata?: BashSessionMetadata
   readonly prompt?: string
   readonly files?: readonly string[]
@@ -533,7 +535,7 @@ export function createHooksRuntime(host: HostAdapter, options: CreateHooksRuntim
       }
     },
 
-    event: async ({ event, sessionMetadata }: RuntimeEventEnvelope): Promise<void> => {
+    event: async ({ event, sessionMetadata, liveTransition }: RuntimeEventEnvelope): Promise<void> => {
       const synchronousBashBudget = createSynchronousBashBudget()
       const activeHooks = refreshHooks()
       const properties = event.properties ?? {}
@@ -554,7 +556,7 @@ export function createHooksRuntime(host: HostAdapter, options: CreateHooksRuntim
           sessionId: sessionID,
           details: { parentID: parentID ?? null },
         })
-        await invokeDispatchHooks(activeHooks, "session.created", sessionID, { sessionMetadata, synchronousBashBudget })
+        await invokeDispatchHooks(activeHooks, "session.created", sessionID, { sessionMetadata, liveTransition, synchronousBashBudget })
         return
       }
 
@@ -574,7 +576,7 @@ export function createHooksRuntime(host: HostAdapter, options: CreateHooksRuntim
           sessionId: sessionID,
           ...(deletedReason ? { details: { reason: deletedReason } } : {}),
         })
-        await invokeDispatchHooks(activeHooks, "session.deleted", sessionID, { sessionMetadata, synchronousBashBudget })
+        await invokeDispatchHooks(activeHooks, "session.deleted", sessionID, { sessionMetadata, liveTransition, synchronousBashBudget })
         return
       }
 

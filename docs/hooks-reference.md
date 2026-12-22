@@ -37,7 +37,7 @@ The `event` and `actions` fields are not required on `{ override: id, disable: t
 
 ## Session scope
 
-For a guard that should apply everywhere, omit `scope` or use `all`. Each process must load the extension and trust the project hooks. `scope` filters events. `runIn: main` is only valid for Bash actions and leaves the process and session unchanged.
+For a guard that should apply everywhere, omit `scope` or use `all`. Each process must load the extension and trust the project hooks. Use `scope: main` to exclude linked children. The legacy `runIn: main` setting works only with Bash actions. A child hook still runs in the current process with the child's `PI_SESSION_ID`.
 
 | Source of the event | Matching scope besides `all` |
 |---|---|
@@ -60,7 +60,7 @@ Pi links to a parent session file. OMP can also store the parent's ID. If the on
 | `file.changed` | After a recognized file mutation | Runs before `tool.after.*` and `tool.after.<name>` for that result |
 | `session.created` | At startup or a new session | Starting a CLI on a saved session counts as startup. In-session resume and fork signals are excluded. |
 | `session.idle` | After the turn settles with no queued continuation | Collected file changes are available here |
-| `session.deleted` | During shutdown or session switch | Best-effort and deduplicated |
+| `session.deleted` | When leaving a session, including a successful fork | Best effort, once per departure |
 
 For a successful `write`, the order is `tool.before.*`, `tool.before.write`, `file.changed`, `tool.after.*`, then `tool.after.write`. Overlapping calls keep that order for each result. A blocked call may have no result. A failed call can still produce `tool.after.*` without any changed files.
 
@@ -83,11 +83,11 @@ Pi 0.86 and later supply a mutable prompt section for extensions. On older Pi ve
 `file.changed` comes from a tool result. Edits you make in another application won't trigger it.
 
 - Pi 1.11 keeps a leading `@` and Unicode spaces. If `edit` finds the file under another spelling, the extension uses the filename in the applied patch. It decodes local `file://` URLs into filesystem paths.
-- OMP can report the resolved path of a write or the operations it applied during an edit. For a multi-file edit, only successful entries contribute paths.
+- OMP can report the resolved path of a write or the operations it applied during an edit. If OMP applies `a.ts` and rejects `b.ts`, only `a.ts` reaches `file.changed`, `tool.after.*`, `tool.after.edit` and the next `session.idle`. A filter for `b.ts` misses all four. An edit with an error can still count if OMP reports an applied diff or changed contents.
 - OMP's `ast_edit` preview and a discarded preview contribute no paths. The tool that applies the edit (`ast_edit`, `resolve` or `bash`) reports the files it changed. If the preview went stale, only the files OMP says it updated count.
 - A failed `write` or `edit` without evidence of an applied change contributes no paths. The extension prefers reported results over conflicting request fields.
 
-For `bash`, the extension infers changes from commands using `rm`, `git rm`, `mv`, `git mv`, `cp`, `git cp`, `touch` or `mkdir`. A failed command can still produce a path. Shell scripts, redirects and other commands may change files without producing a path.
+For `bash`, the extension infers changes from commands using `rm`, `git rm`, `mv`, `git mv`, `cp`, `git cp`, `touch` or `mkdir`. For example, `rm absent.ts` can report `absent.ts` even when the file never existed. `echo hi > redirected.ts` writes a file but supplies no inferred path. Shell scripts can also change files without a matching event.
 
 For custom tools named `multiedit`, `patch`, or `apply_patch`, the extension uses successful entries in `details.perFileResults` when available. Otherwise it infers paths from successful calls only. Unknown and non-mutating tools are pathless.
 
@@ -95,11 +95,13 @@ For custom tools named `multiedit`, `patch`, or `apply_patch`, the extension use
 
 Pi before `0.80.4` and OMP before `18.21.0` can still report a busy session during the final `agent_end`. On these versions, the extension treats a normal assistant stop with no queued messages as idle. Errors can trigger retries, so they do not count as a normal stop.
 
-OMP can pause a turn while it waits for a background task. The extension skips those pauses. For subagents that OMP identifies, it uses the final `agent_end` because OMP skips `session_stop`.
+If you cancel a turn after writing `a.ts`, idle runs once with `a.ts`. The next turn starts with an empty list. A background pause or pending retry in OMP does not end the turn. For subagents that OMP identifies, it uses the final `agent_end` because OMP skips `session_stop`.
 
 The runtime collects changes until idle. When turns overlap, idle hooks for the same session run in order so the next hook can read the remaining changes. Before cleanup on shutdown or a switch, the extension waits up to 1.5 seconds for pending idle hooks. OMP 19.8.8 and 19.8.9 allow two seconds for shutdown handlers. The host can interrupt longer actions.
 
-`session.deleted` means the host is leaving a session. The saved session may still exist. Pi runs cleanup on shutdown, including when a switch goes ahead. OMP runs it after a successful switch or on shutdown. Cancelling a switch leaves the session active. If you resume it and leave again, cleanup runs again. A host-supplied reason appears in debug logs only; hooks cannot filter on it.
+`session.deleted` runs when the host leaves a session. The saved session may still exist. A successful fork or branch cleans up the parent once. Cancelling the transition keeps the parent active. If you resume the parent and leave again, it gets another cleanup. Quitting the child cleans up the child.
+
+Pi can run cleanup when reloading extensions. OMP can refresh hook files in place. Neither a reload nor an in-session fork triggers `session.created`. A host-supplied reason appears only in debug logs and cannot be used as a filter.
 
 Use `bash:` for cleanup work. The extension skips `tool:` follow-ups on `session.deleted` because the session is closing. A late tool result can still trigger `file.changed` and `tool.after.*` for the original session. Its changes stay out of the next idle event when you resume.
 
@@ -175,6 +177,10 @@ The current matching Pi or OMP session receives a follow-up prompt asking it to 
 
 Pi and older OMP versions queue a normal follow-up. OMP `18` and later use `aside`: the message arrives at the next step boundary during a turn and can start a new turn when idle. Use a [path condition](#conditions) on idle follow-ups so an unchanged session doesn't keep requesting work.
 
+In print and JSON modes, both hosts skip `tool:` at `session.created` so the user's request goes first. Use [`user.prompt.submit`](#prompt-context) to add context to that request. OMP also skips one-shot `session.idle` follow-ups. Pi can deliver them. The extension warns once for each skipped event.
+
+Use `tool.after.*` for a follow-up during a turn. In the TUI and RPC, startup and idle follow-ups can also reach the model. The extension skips `tool:` during `session.deleted`.
+
 The host receives the original `args`, including any secrets. Keep credentials out of prompts. The extension masks sensitive fields in its own [debug log](./debugging-hooks.md#trace-one-hook).
 
 ### `notify`
@@ -197,7 +203,11 @@ actions:
       message: "Approve this bash call."
 ```
 
-`message` is required. A rejection or confirmation error blocks a `tool.before.*` call. Without UI, confirmation denies unless `PI_YAML_HOOKS_CONFIRM_AUTO_APPROVE=1` is set.
+`message` is required. Put [approval before the tool](./examples.md#confirm-every-bash-tool-call) to prevent a call. A refusal, timeout, UI error or unavailable dialog blocks the call. The [headless test opt-in](./setup.md#environment-variables) applies only to pre-tool confirmation without UI in non-RPC sessions.
+
+Other valid placements still load with an advisory. If you decline after a write, the file stays on disk. The rest of that hook is skipped, including any later Bash actions. Other hooks still run. A timeout or unavailable dialog has the same effect.
+
+At RPC startup, Pi skips the dialog and the rest of that hook. OMP can ask the client for approval. Neither host waits for approval at RPC shutdown. A disconnect never counts as approval.
 
 ### `setStatus`
 
@@ -227,7 +237,7 @@ hooks:
       - bash: "./scripts/check-command.sh"
 ```
 
-`action: stop` still requires a blocking result. A successful script allows the tool to proceed. See the [guard example](./examples.md#block-a-destructive-command) for a complete command.
+Exit `2` blocks only this call, with or without `action: stop`. The agent can try another call in the same turn. Existing hooks can keep `action: stop`. A successful script still allows the tool to proceed. See the [guard example](./examples.md#block-a-destructive-command) for a complete command.
 
 ## Rewriting tool arguments
 

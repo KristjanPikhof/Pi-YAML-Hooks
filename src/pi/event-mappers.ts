@@ -83,6 +83,7 @@ type OmpEditResultDetail = {
   readonly op?: unknown;
   readonly move?: unknown;
   readonly isError?: unknown;
+  readonly rejected?: unknown;
   readonly diff?: unknown;
   readonly oldText?: unknown;
   readonly newText?: unknown;
@@ -109,7 +110,7 @@ function reportedChanges(event: ToolResultEvent, host: HookHostKind, args: Recor
   const { toolName, details, isError } = event;
   if (toolName === "patch" || toolName === "apply_patch" || toolName === "multiedit") {
     if (isRecord(details) && Array.isArray(details.perFileResults)) {
-      return getToolFileChanges("multiedit", { edits: successfulEdits(details.perFileResults) });
+      return getToolFileChanges("multiedit", { edits: successfulEdits(details.perFileResults, toolName) });
     }
     return isError === true ? [] : undefined;
   }
@@ -145,9 +146,16 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
 }
 
-function successfulEdits(results: unknown[]): Record<string, unknown>[] {
+function rejectedWithoutChanges(detail: OmpEditResultDetail, failed = false): boolean {
+  if (!failed && detail.isError !== true && !detail.rejected) return false;
+  const { diff, oldText, newText } = detail;
+  return !(typeof diff === "string" && diff.length > 0) &&
+    !(typeof oldText === "string" && typeof newText === "string" && oldText !== newText);
+}
+
+function successfulEdits(results: unknown[], toolName: string): Record<string, unknown>[] {
   return results.filter(isRecord)
-    .filter(entry => entry.isError !== true)
+    .filter(entry => toolName === "edit" ? !rejectedWithoutChanges(entry) : entry.isError !== true)
     .map(normalizeOmpEditDetail)
     .filter((entry): entry is Record<string, unknown> => entry !== undefined);
 }
@@ -198,14 +206,10 @@ function normalizeToolResultArgs(event: ToolResultEvent, hostKind: HookHostKind)
   const details = edit.details ?? {};
 
   if (Array.isArray(details.perFileResults)) {
-    return withAuthoritativeMutationArgs(args, { edits: successfulEdits(details.perFileResults) });
+    return withAuthoritativeMutationArgs(args, { edits: successfulEdits(details.perFileResults, event.toolName) });
   }
 
-  const hasAppliedEvidence =
-    (typeof details.diff === "string" && details.diff.length > 0) ||
-    typeof details.oldText === "string" ||
-    typeof details.newText === "string";
-  if (edit.isError === true && !hasAppliedEvidence) {
+  if (rejectedWithoutChanges(details, edit.isError === true)) {
     return withAuthoritativeMutationArgs(args, { edits: [] });
   }
 

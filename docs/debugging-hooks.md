@@ -62,6 +62,6 @@ The logger masks [sensitive argument fields](./hooks-reference.md#bash-input). F
 | OMP previews an edit but no file hook runs | Wait for OMP to apply the edit. If it runs `resolve` through Bash, check `tool.after.bash` and [file changes](./hooks-reference.md#file-changes). |
 | A rewrite has no effect | Check [host versions and the stdout format](./hooks-reference.md#rewriting-tool-arguments). Send diagnostics to stderr. |
 | The model misses context | Check that the turn has a user prompt and the hook exits `0` with nonempty stdout. Check truncation and the [64 KiB limit](./hooks-reference.md#prompt-context). |
-| Approval fails or a notification is missing | The host must expose the [matching UI method](./hooks-reference.md#host-ui-and-diagnostics). Headless confirmation denies by default. |
-| A follow-up never runs | `tool:` sends a request to the current matching session. A switch may prevent delivery, and the agent decides whether to act. |
+| Approval fails or a notification is missing | Check the [UI method](./hooks-reference.md#host-ui-and-diagnostics). Use [pre-tool approval](./hooks-reference.md#confirm) to prevent a call. Pi RPC startup and RPC shutdown cannot wait for an answer. |
+| A follow-up never runs | Check [delivery by mode](./hooks-reference.md#tool). Print and JSON skip startup prompts and OMP also skips idle prompts in those modes. Use `user.prompt.submit` for first-request context. A queued prompt still leaves the decision to the agent. |
 | Cleanup ran earlier than expected | A session switch can trigger `session.deleted`. Long work can outlast the [shutdown window](./hooks-reference.md#idle-and-shutdown). |
