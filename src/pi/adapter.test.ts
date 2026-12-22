@@ -1071,6 +1071,39 @@ const cases: Case[] = [
     }),
   })),
   {
+    name: "OMP rejected edits never reach path filters or idle via the pending request",
+    run: () => withIsolatedProject(true, async projectDir => {
+      const events = ["file.changed", "tool.after.*", "tool.after.edit", "session.idle"]
+      writeProjectHooks(projectDir, JSON.stringify({ hooks: events.flatMap(event => [
+        { event, actions: [{ bash: `printf '%s\\n' "$(cat)" >> results.ndjson` }] },
+        ...["a.ts", "b.ts"].map(file => ({
+          event, conditions: [{ matchesAnyPath: file }], actions: [{ notify: file }],
+        })),
+      ]) }))
+      const harness = new FakePiHarness(projectDir, "s", "omp")
+      harness.register()
+      await harness.agentStart()
+      const input = { edits: [{ path: "a.ts" }, { path: "b.ts" }] }
+      const rejected = { path: "b.ts", diff: "", rejected: "No match", oldText: "b", newText: "b" }
+      for (const toolCallId of ["mixed", "failed"]) {
+        await harness.toolCall("edit", toolCallId, input)
+        const a = toolCallId === "mixed" ? { path: "a.ts", diff: "+1|new" } : { ...rejected, path: "a.ts" }
+        await harness.emit("tool_result", { toolName: "edit", toolCallId, isError: true, input,
+          details: { perFileResults: [a, rejected] } })
+      }
+      await harness.sessionStop()
+      await harness.agentEnd()
+      const rows = readFileSync(path.join(projectDir, "results.ndjson"), "utf8").trim().split("\n").map(line => JSON.parse(line))
+      const changed = (event: string) => [event, ["a.ts"], [{ operation: "modify", path: "a.ts" }]]
+      assert.deepEqual(rows.map(row => [row.event, row.files, row.changes]), [
+        ...events.slice(0, 3).map(changed), ["tool.after.*", undefined, []],
+        ["tool.after.edit", undefined, []], changed("session.idle"),
+      ])
+      assert.deepEqual(harness.notifications, Array(4).fill("a.ts"))
+      return { ok: true }
+    }),
+  },
+  {
     name: "OMP edit result details drive hashline and apply_patch file.changed paths",
     run: async () =>
       await withIsolatedProject(true, async (projectDir) => {
