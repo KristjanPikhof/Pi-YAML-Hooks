@@ -91,6 +91,7 @@ const server = createServer(async (req, res) => {
   let body = ""
   req.setEncoding("utf8")
   for await (const chunk of req) body += chunk
+  if (activeCalls !== calls && requests.length >= 12) return res.writeHead(400).end()
   const call = testingTask ? taskCall(JSON.parse(body)) : activeCalls[requests.length]
   requests.push(body)
   const id = `smoke-${requests.length}`
@@ -125,7 +126,7 @@ async function runTurnIn(project, sessionArgs) {
         PI_CODING_AGENT_DIR: agentDir, npm_config_prefix: process.env.npm_config_prefix, NPM_CONFIG_PREFIX: process.env.NPM_CONFIG_PREFIX,
       } : { OMP_PROFILE: process.env.OMP_PROFILE, OMP_SKIP_SETUP: "1" }),
       PI_YAML_HOOKS_TRUST_PROJECT: "1",
-      PI_YAML_HOOKS_DEBUG: "1", PI_YAML_HOOKS_LOG_FILE: debugLog,
+      PI_YAML_HOOKS_DEBUG: "1", PI_YAML_HOOKS_LOG_FILE: path.join(project, "hooks.ndjson"),
     },
   })
   // Both CLIs read piped input until EOF before starting a turn.
@@ -200,6 +201,27 @@ async function checkPartialEdit() {
   console.log("omp mixed rejection: A edited, B unchanged, A only on " + events.join(", ") + ", B matches 0")
 }
 
+const follow = path => ({ tool: { name: "read", args: { path } } })
+async function checkStartup(mode) {
+  const project = scenario("startup-" + mode, { hooks: [
+    { event: "session.created", actions: [follow("startup-marker")] },
+    { event: "tool.after.write", actions: [follow("active-marker")] },
+  ] }, [["write", { path: "marker.ts", content: "written" }]])
+  const { stdout, stderr } = await runTurnIn(project, mode === "json" ? ["--mode", "json"] : [])
+  if (mode === "json") {
+    const frames = stdout.trim().split("\n").map(JSON.parse)
+    assert.ok(frames.every(frame => frame.type) && frames.some(frame => frame.type === "agent_end"))
+  }
+  assert.equal((stderr.match(/Skipped tool: on session.created/g) ?? []).length, 1)
+  assert.doesNotMatch(stdout + stderr, /already processing|startup-marker/)
+  assert.equal(requests.length, isPi ? 3 : 2)
+  for (const body of requests) assert.equal((body.match(/Check hook behavior/g) ?? []).length, 1)
+  assert.ok(requests.every(body => !body.includes("startup-marker")))
+  assert.equal(requests.findIndex(body => body.includes("active-marker")), requests.length - 1)
+  assert.ok(!readFileSync(path.join(project, "hooks.ndjson"), "utf8").includes("startup-marker"))
+  console.log(`${host} ${mode}: ${requests.length} requests, user first, active marker last, startup skipped once`)
+}
+
 const sessions = () => readFileSync(path.join(cwd, "sessions.tsv"), "utf8").trim().split("\n").map(line => line.split("\t"))
 writeFileSync(models, JSON.stringify({ providers: { smoke } }), { flag: "wx" })
 let rows
@@ -251,6 +273,7 @@ try {
   }
   if (!lifecycleOnly) await checkGuard()
   if (!lifecycleOnly && !isPi) await checkPartialEdit()
+  if (!lifecycleOnly) for (const mode of ["print", "json"]) await checkStartup(mode)
 } finally {
   server.closeAllConnections()
   server.close()

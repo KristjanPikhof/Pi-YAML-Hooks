@@ -191,8 +191,10 @@ export function createRuntimeRegistry(pi: ExtensionAPI, capabilities: HostCapabi
         });
       }
       const summary = formatHookLoadSummary(loaded);
-      // eslint-disable-next-line no-console
-      console.info(summary);
+      // OMP forwards console.info to stdout even when it carries JSON frames.
+      const mode = (latestContexts.get(cwd) as { mode?: unknown } | undefined)?.mode;
+      if (mode === "json" || mode === "rpc") console.error(summary);
+      else console.info(summary);
       logger.info("config_load", "Hook configuration loaded.", {
         cwd,
         details: { files: loaded.files, summary, sources: loaded.sources },
